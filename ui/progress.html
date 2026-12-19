@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN" data-type="software">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="page-type" content="software" />
+    <meta name="site-kind" content="software" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="description" content="FluxDown 正在下载的文件、进度和实时速度" />
+    <link rel="icon" href="./icon.png" />
+    <title>FluxDown · 下载进度</title>
+    <link rel="stylesheet" href="./style.css" />
+    <link rel="stylesheet" href="./progress.css" />
+  </head>
+  <body>
+    <main id="progress" data-tauri-drag-region="deep" hidden>
+      <svg viewBox="0 0 48 48" aria-hidden="true">
+        <circle class="rail" cx="24" cy="24" r="20.5" />
+        <circle id="arc" cx="24" cy="24" r="20.5" pathLength="100" transform="rotate(-90 24 24)" />
+        <path d="M24 15v13m-6-6 6 6 6-6M17 33h14" />
+      </svg>
+      <div class="details-line">
+        <h1><span id="filename"></span><span id="extension"></span></h1>
+        <div class="metrics"><strong id="speed"></strong><span id="size"></span></div>
+      </div>
+      <div class="values">
+        <output id="percent" aria-live="off"></output>
+        <span id="counter"></span>
+      </div>
+    </main>
+    <script type="module" src="./progress.js"></script>
+  </body>
+</html>

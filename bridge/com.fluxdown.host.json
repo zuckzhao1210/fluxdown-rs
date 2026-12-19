@@ -1,0 +1,9 @@
+{
+  "name": "com.fluxdown.host",
+  "description": "FluxDown browser bridge",
+  "path": "FluxDownHost.exe",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://mjocmfdkpccgegmhpkjlnfddgnngpile/"
+  ]
+}

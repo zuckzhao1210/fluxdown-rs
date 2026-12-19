@@ -1,0 +1,43 @@
+html {background:transparent}
+body {height:100dvh;display:grid;place-items:center}
+#progress[hidden],[hidden] {display:none}
+#progress {
+  width:min(324px,calc(100vw - 20px));
+  height:76px;
+  display:grid;
+  grid-template-columns:46px minmax(0,1fr) auto;
+  align-items:center;
+  gap:12px;
+  padding:0 16px 0 13px;
+  border-radius:18px;
+  border:1px solid light-dark(#dce3ef,#393f4d);
+  background:linear-gradient(112deg,light-dark(#f1f6ff,#192439),var(--canvas) 54%);
+  box-shadow:0 3px 8px #07173825,0 1px 2px #07173812;
+  cursor:grab;
+}
+#progress:active {cursor:grabbing}
+#progress svg {width:46px;height:46px;fill:none;stroke-width:3.6;stroke-linecap:round;stroke-linejoin:round}
+.rail {stroke:light-dark(#dce6f7,#333f53)}
+#arc {stroke:light-dark(#2568ef,#7faeff);stroke-dasharray:100;transition:stroke-dashoffset .26s var(--ease)}
+#progress path {stroke:var(--blue);stroke-width:2.25}
+#progress h1 {display:flex;font-size:14px;font-weight:600;letter-spacing:0;white-space:nowrap;color:var(--ink)}
+#filename,#size {overflow:hidden;text-overflow:ellipsis}
+#extension {flex:none}
+.details-line,.metrics {min-width:0}
+.metrics {display:flex;align-items:center;gap:8px;white-space:nowrap;margin-top:5px;font-size:12px;color:var(--muted)}
+#speed {font-weight:600;color:var(--blue);flex:none}
+#size {border-left:1px solid var(--line);padding-left:8px;line-height:1.1}
+.values {text-align:right;display:grid;justify-items:end;align-items:center;gap:3px}
+#percent {font:600 21px/1.1 "Segoe UI Variable Display","Segoe UI",sans-serif;letter-spacing:-.045em;font-variant-numeric:tabular-nums}
+#counter {font-size:11.5px;line-height:16px;color:var(--muted);white-space:nowrap}
+#counter:empty {display:none}
+#progress.indeterminate #arc {stroke-dasharray:23 77;stroke-dashoffset:0}
+#progress.switching #arc {transition:none}
+@media (prefers-reduced-motion:no-preference) {
+  @keyframes reveal-task {from {opacity:.2;transform:translateY(4px)}}
+  @keyframes enter-progress {from {opacity:0;transform:translateY(5px) scale(.985)}}
+  @keyframes waiting {to {stroke-dashoffset:-100}}
+  #progress {animation:enter-progress .22s var(--ease)}
+  .switching :is(.details-line,.values) {animation:reveal-task .22s var(--ease)}
+  #progress.indeterminate #arc {animation:waiting 2s linear infinite}
+}

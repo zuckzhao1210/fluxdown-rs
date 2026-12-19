@@ -1,0 +1,17 @@
+# Build outputs
+/src-tauri/target/
+/dist/
+
+# Download temporary files
+*.part
+*.part.json
+*.tmp
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo

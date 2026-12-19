@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="color-scheme" content="light dark">
+  <title>FluxDown</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <img src="icons/48.png" width="32" height="32" alt="">
+    <h1>FluxDown</h1>
+    <span id="status" role="status">正在连接</span>
+  </header>
+  <main>
+    <label class="row">自动接管下载<input id="enabled" type="checkbox" role="switch" disabled></label>
+    <label id="loginRow" class="row" hidden>
+      <span>向本机共享登录状态<small id="site"></small></span>
+      <input id="login" type="checkbox" role="switch" disabled>
+    </label>
+    <details>
+      <summary>接管规则</summary>
+      <form>
+        <label>文件类型（* 全部）<textarea id="types" rows="2" spellcheck="false"></textarea></label>
+        <label>仅允许域名<textarea id="allow" rows="1" spellcheck="false"></textarea></label>
+        <label>排除域名<textarea id="exclude" rows="1" spellcheck="false"></textarea></label>
+        <footer><output id="saved"></output><button type="submit">保存</button></footer>
+      </form>
+    </details>
+  </main>
+  <section>
+    <h2>页面视频 <span id="count"></span></h2>
+    <div id="media"></div>
+    <div id="feedback" role="status"></div>
+  </section>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

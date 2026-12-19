@@ -1,0 +1,1207 @@
+import { icon } from "./icons.js";
+import { fmtBytes } from "./format.js";
+
+const core = window.__TAURI__?.core;
+const eventApi = window.__TAURI__?.event;
+
+const flux = {
+  getState: () => core.invoke("get_state"),
+  add: (inputs) => core.invoke("add_tasks", { inputs }),
+  dismiss: (offerId, kind) => core.invoke("dismiss_offer", { offerId, kind }),
+  action: (id, kind) => core.invoke("task_action", { id, kind }),
+  rename: (id, name) => core.invoke("rename_task", { id, name }),
+  updateUrl: (id, url, headers) => core.invoke("update_task_url", { id, url, headers }),
+  tune: (id, limit) => core.invoke("tune_task", { id, limit }),
+  settings: (settings) => core.invoke("update_settings", { settings }),
+  pickFolder: () => core.invoke("pick_folder"),
+  openExtension: () => core.invoke("open_extension_dir"),
+  registerHost: () => core.invoke("register_browser_host"),
+  paste: () => core.invoke("read_clipboard"),
+  expandUrls: (lines) => core.invoke("expand_urls", { lines }),
+  probeHls: (url, headers) => core.invoke("probe_hls", { url, headers }),
+  onState: (cb) => eventApi.listen("state", (e) => cb(e.payload), { target: "main" }),
+};
+
+const CAT_META = {
+  "软件安装包": { ic: "appWindow", color: "blue" },
+  "压缩文件": { ic: "archive", color: "orange" },
+  "文档": { ic: "fileText", color: "teal" },
+  "视频": { ic: "film", color: "sky" },
+  "音乐": { ic: "music", color: "pink" },
+  "图片": { ic: "image", color: "green" },
+  "其他": { ic: "file", color: "grey" },
+};
+
+const STATUS_LABELS = {
+  queued: "等待中",
+  scheduled: "定时中",
+  running: "下载中",
+  paused: "已暂停",
+  done: "已完成",
+  error: "失败",
+};
+
+const POST_ACTION_LABELS = {
+  none: "无完成后动作",
+  shutdown: "完成后关机",
+  sleep: "完成后睡眠",
+  hibernate: "完成后休眠",
+  exit: "完成后退出",
+  sound: "完成后提示音",
+};
+
+const VIEWS = [
+  { key: "all", label: "全部", ic: "list" },
+  { key: "running", label: "下载中", ic: "arrowDown" },
+  { key: "paused", label: "已暂停", ic: "pauseCircle" },
+  { key: "queued", label: "等待中", ic: "clock" },
+  { key: "done", label: "已完成", ic: "check" },
+  { key: "error", label: "失败", ic: "alert" },
+];
+
+const SORTS = {
+  "添加时间": (a, b) => b.created - a.created,
+  "优先级": (a, b) => (b.priority - a.priority) || (b.created - a.created),
+  "文件名": (a, b) => a.name.localeCompare(b.name, "zh-CN"),
+  "大小": (a, b) => (b.total || b.done) - (a.total || a.done),
+  "进度": (a, b) => ratioOf(b) - ratioOf(a),
+};
+
+const uiState = {
+  data: null,
+  view: "all",
+  sort: "添加时间",
+  query: "",
+  selected: new Set(),
+  inspectId: "",
+  bannerError: "",
+};
+
+const el = (tag, props = {}, ...children) => {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (v == null || v === false) continue;
+    if (k === "className") node.className = v;
+    else if (k === "textContent") node.textContent = v;
+    else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2).toLowerCase(), v);
+    else if (k === "checked" || k === "disabled" || k === "value") node[k] = v;
+    else node.setAttribute(k, v === true ? "" : String(v));
+  }
+  for (const ch of children.flat()) {
+    if (ch == null || ch === false) continue;
+    node.append(typeof ch === "string" ? document.createTextNode(ch) : ch);
+  }
+  if (tag === "button" && !node.textContent.trim() && !node.hasAttribute("aria-label")) {
+    node.setAttribute("aria-label", node.title || "关闭");
+  }
+  return node;
+};
+
+const fmtEta = (t) => {
+  if (t.status !== "running" || !t.speed || !t.total || t.done >= t.total) return "—";
+  const sec = Math.ceil((t.total - t.done) / t.speed);
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+};
+
+const ratioOf = (t) => {
+  if (t.status === "done") return 1;
+  if (t.total > 0) return Math.min(1, t.done / t.total);
+  if (t.parts?.length) return t.parts.reduce((s, p) => s + p, 0) / t.parts.length;
+  return 0;
+};
+
+const sparklineSvg = (values, cls = "chart") => {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 120 32");
+  svg.setAttribute("preserveAspectRatio", "none");
+  svg.classList.add(cls);
+  const arr = values && values.length ? values : [0, 0];
+  const max = Math.max(1, ...arr);
+  const pts = arr.map((v, i) => {
+    const x = arr.length === 1 ? 120 : (i / (arr.length - 1)) * 120;
+    const y = 30 - (v / max) * 26;
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  });
+  const poly = document.createElementNS(ns, "polyline");
+  poly.setAttribute("fill", "none");
+  poly.setAttribute("stroke", "currentColor");
+  poly.setAttribute("stroke-width", "1.8");
+  poly.setAttribute("points", pts.join(" "));
+  svg.append(poly);
+  return svg;
+};
+
+const runSafe = async (promise) => {
+  try {
+    uiState.bannerError = "";
+    return await promise;
+  } catch (e) {
+    uiState.bannerError = String(e);
+    render();
+  }
+};
+
+function filteredTasks() {
+  if (!uiState.data) return [];
+  const q = uiState.query.trim().toLowerCase();
+  const list = uiState.data.tasks.filter((t) => {
+    if (uiState.view === "queued" && !(t.status === "queued" || t.status === "scheduled")) return false;
+    else if (["running", "paused", "done", "error"].includes(uiState.view) && t.status !== uiState.view) return false;
+    else if (!VIEWS.some((v) => v.key === uiState.view) && t.category !== uiState.view) return false;
+    if (q && !t.name.toLowerCase().includes(q) && !t.url.toLowerCase().includes(q)) return false;
+    return true;
+  });
+  list.sort(SORTS[uiState.sort] || SORTS["添加时间"]);
+  return list;
+}
+
+function viewCount(key) {
+  const tasks = uiState.data?.tasks || [];
+  if (key === "all") return tasks.length;
+  if (key === "queued") return tasks.filter((t) => t.status === "queued" || t.status === "scheduled").length;
+  if (["running", "paused", "done", "error"].includes(key)) return tasks.filter((t) => t.status === key).length;
+  return tasks.filter((t) => t.category === key).length;
+}
+
+function applyTheme(theme) {
+  const root = document.documentElement;
+  if (theme === "light" || theme === "dark") root.setAttribute("data-theme", theme);
+  else root.removeAttribute("data-theme");
+}
+
+function renderSidebar() {
+  const data = uiState.data;
+  const categories = [...(data.settings.categories || []).map((c) => c.name), "其他"];
+  const nav = el("nav", { "aria-label": "下载视图" });
+  for (const v of VIEWS) {
+    nav.append(
+      el(
+        "button",
+        {
+          "aria-current": uiState.view === v.key ? "page" : null,
+          onClick: () => { selectView(v.key); },
+        },
+        icon(v.ic),
+        v.label,
+        el("span", { className: "count", textContent: String(viewCount(v.key) || "") })
+      )
+    );
+  }
+  nav.append(el("div", { className: "group-title", textContent: "文件分类" }));
+  for (const cat of categories) {
+    const meta = CAT_META[cat] || CAT_META["其他"];
+    nav.append(
+      el(
+        "button",
+        {
+          "aria-current": uiState.view === cat ? "page" : null,
+          onClick: () => { selectView(cat); },
+        },
+        icon(meta.ic),
+        cat,
+        el("span", { className: "count", textContent: String(viewCount(cat) || "") })
+      )
+    );
+  }
+
+  return el(
+    "aside",
+    { id: "navigation" },
+    el("div", { className: "brand", "data-tauri-drag-region": "deep" },
+      el("img", { src: "./icon.png", alt: "", width: 32, height: 32, draggable: "false" }), "FluxDown"),
+    el("button", { className: "primary add", onClick: () => openAddDialog("") }, icon("plus"), "新建任务"),
+    nav,
+    el(
+      "div",
+      { className: "bottom" },
+      el(
+        "button",
+        { onClick: () => openSettingsDialog("integration") },
+        icon("puzzle"),
+        "浏览器扩展",
+        el("small", {
+          className: data.integration ? "registered" : "grey",
+          textContent: data.integration ? "已注册" : "未注册",
+        })
+      ),
+      el("button", { onClick: () => openSettingsDialog() }, icon("settings"), "设置")
+    )
+  );
+}
+
+function selectView(view) {
+  uiState.view = view;
+  uiState.inspectId = "";
+  toggleNav(false);
+  render();
+}
+
+function toggleNav(open) {
+  document.getElementById("root").classList.toggle("nav-open", open);
+  document.getElementById("nav-toggle")?.setAttribute("aria-expanded", String(open));
+}
+
+function renderWindowControls() {
+  const win = window.__TAURI__?.window?.getCurrentWindow();
+  if (!win) return null;
+
+  const control = (label, glyph, action) => el("button", {
+    className: "icon", "aria-label": label, onClick: () => runSafe(action()),
+  }, icon(glyph));
+  const maximize = control("最大化", "maximize", () => win.toggleMaximize());
+  // Windows can change the window state through snapping or a title double-click.
+  const syncMaximize = async () => {
+    const maximized = await win.isMaximized();
+    const label = maximized ? "还原" : "最大化";
+    if (maximize.getAttribute("aria-label") === label) return;
+    maximize.setAttribute("aria-label", label);
+    maximize.replaceChildren(icon(maximized ? "restore" : "maximize"));
+  };
+  let resizeTimer;
+  window.addEventListener("resize", () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => runSafe(syncMaximize()), 80);
+  });
+  runSafe(syncMaximize());
+  return el("div", { className: "window-controls", role: "group", "aria-label": "窗口" },
+    control("最小化", "minimize", () => win.minimize()),
+    maximize,
+    control("关闭", "x", () => win.close()));
+}
+
+function renderToolbar() {
+  const searchInput = el("input", {
+    type: "search",
+    placeholder: "搜索文件名或链接",
+    "aria-label": "搜索文件名或链接",
+    value: uiState.query,
+    onInput: (e) => {
+      uiState.query = e.target.value;
+      render();
+    },
+  });
+
+  const sortSelect = el(
+    "select",
+    {
+      "aria-label": "排序",
+      value: uiState.sort,
+      onChange: (e) => {
+        uiState.sort = e.target.value;
+        render();
+      },
+    },
+    Object.keys(SORTS).map((k) => el("option", { value: k, textContent: k, selected: uiState.sort === k }))
+  );
+  const bulk = (kind, states) => runSafe(Promise.all(uiState.data.tasks
+    .filter((task) => states.includes(task.status))
+    .map((task) => flux.action(task.id, kind))));
+
+  return el(
+    "header", { className: "toolbar", "data-tauri-drag-region": true },
+    el("button", {
+      id: "nav-toggle", className: "icon", "aria-label": "导航", "aria-expanded": "false",
+      "aria-controls": "navigation", onClick: () => toggleNav(!document.getElementById("root").classList.contains("nav-open")),
+    }, icon("menu")),
+    el("h1", { "data-tauri-drag-region": true }),
+    el("label", { className: "search" }, icon("search"), searchInput),
+    el("label", { className: "sort" }, icon("sort"), sortSelect),
+    el("div", { className: "bulk" },
+      el("button", { className: "primary compact-add", "aria-label": "新建任务", onClick: () => openAddDialog("") }, icon("plus")),
+      el("button", { className: "quiet", id: "start-all", title: "全部开始",
+        onClick: () => bulk("resume", ["paused", "error"]) }, icon("play"), el("span", {}, "全部开始")),
+      el("button", { className: "quiet", id: "pause-all", title: "全部暂停",
+        onClick: () => bulk("pause", ["running", "queued"]) }, icon("pause"), el("span", {}, "全部暂停"))
+    ),
+    renderWindowControls()
+  );
+}
+
+// Reuse native menus so periodic list updates never invalidate an open menu.
+const taskMenus = new Map();
+let menuTaskId;
+async function showTaskMenu(task) {
+  const done = task.status === "done";
+  menuTaskId = task.id;
+  if (!taskMenus.has(done)) {
+    const command = (text, kind, enabled = true) => ({
+      text, enabled, action: () => runSafe(flux.action(menuTaskId, kind)),
+    });
+    const menu = await window.__TAURI__.menu.Menu.new({
+      items: [
+        command("打开文件", "open", done),
+        command("打开所在文件夹", "folder"),
+        { text: "其他工具", items: [command("共享", "share", done)] },
+      ],
+    });
+    taskMenus.set(done, menu);
+  }
+  await taskMenus.get(done).popup();
+}
+
+function updateProgress(row, task) {
+  const pct = Math.round(ratioOf(task) * 100);
+  const bytes = fmtBytes(task.done);
+  const size = task.total && task.status !== "done" ? `${bytes} / ${fmtBytes(task.total)}` : bytes;
+  row.querySelector(".file-size").textContent = task.error || size;
+  row.querySelector(".status-text").textContent = task.status === "running"
+    ? `${pct}%` : STATUS_LABELS[task.status] || task.status;
+  row.querySelector(".part-count").textContent = task.parts?.length > 1 ? `${task.parts.length} 片` : "";
+  row.querySelector(".track span").style.transform = `scaleX(${pct / 100})`;
+  row.querySelector(".rate").textContent = task.speed ? `${fmtBytes(task.speed)}/s` : "—";
+  row.querySelector(".eta").textContent = fmtEta(task);
+}
+
+function renderTaskRow(task) {
+  const meta = CAT_META[task.category] || CAT_META["其他"];
+  const ext = task.name.match(/\.([a-z0-9]{1,4})$/i)?.[1].toUpperCase();
+  const color = ext === "PDF" ? "red" : meta.color;
+  const isSelected = uiState.selected.has(task.id);
+  const isInspect = uiState.inspectId === task.id;
+
+  const pauseOrResume =
+    task.status === "done"
+      ? el("button", {
+          className: "icon",
+          title: "打开文件",
+          onClick: (e) => { e.stopPropagation(); runSafe(flux.action(task.id, "open")); },
+        }, icon("open"))
+      : task.status === "running" || task.status === "queued"
+        ? el("button", {
+            className: "icon",
+            title: "暂停",
+            onClick: (e) => { e.stopPropagation(); runSafe(flux.action(task.id, "pause")); },
+          }, icon("pause"))
+        : el("button", {
+            className: "icon",
+            title: "继续",
+            onClick: (e) => { e.stopPropagation(); runSafe(flux.action(task.id, "resume")); },
+          }, icon("play"));
+
+  return el(
+    "div",
+    {
+      "data-id": task.id,
+      className: `row ${task.status} ${isSelected ? "highlight" : ""} ${isInspect ? "active" : ""}`,
+      onContextMenu: (e) => {
+        e.preventDefault();
+        runSafe(showTaskMenu(task));
+      },
+      onClick: () => {
+        uiState.inspectId = isInspect ? "" : task.id;
+        render();
+      },
+    },
+    el("input", {
+      type: "checkbox",
+      checked: isSelected,
+      "aria-label": `选择 ${task.name}`,
+      onClick: (e) => e.stopPropagation(),
+      onChange: (e) => {
+        if (e.target.checked) uiState.selected.add(task.id);
+        else uiState.selected.delete(task.id);
+        render();
+      },
+    }),
+    el(
+      "button",
+      { className: "file", "aria-expanded": String(isInspect), "aria-label": task.name },
+      el("span", { className: `file-icon ${color}`, "aria-hidden": "true" },
+        ext ? el("span", { textContent: ext }) : icon(meta.ic)),
+      el(
+        "span",
+        { className: "file-info" },
+        el(
+          "span",
+          { className: "file-title" },
+          el("b", { textContent: task.name, title: task.name }),
+          task.priority > 0 && el("span", { className: "badge", textContent: "置顶" }),
+          task.hasHeaders && el("span", { className: "badge", textContent: "鉴权" })
+        ),
+        el("span", { className: task.error ? "file-size red" : "file-size" })
+      )
+    ),
+    el(
+      "div",
+      { className: "progress" },
+      el("div", { className: "status-line" },
+        task.status === "done" && icon("check"),
+        task.status === "error" && icon("alert"),
+        task.status === "scheduled" && icon("clock"),
+        el("span", { className: "status-text" }), el("span", { className: "part-count" })),
+      el("div", { className: "track" }, el("span"))
+    ),
+    el("span", { className: "rate" }),
+    el("span", { className: "eta" }),
+    el(
+      "div",
+      { className: "actions" },
+      pauseOrResume,
+      el("button", {
+        className: "icon",
+        title: "打开所在文件夹",
+        onClick: (e) => { e.stopPropagation(); runSafe(flux.action(task.id, "folder")); },
+      }, icon("folder")),
+      el("button", {
+        className: "icon remove",
+        title: "移除任务",
+        onClick: (e) => { e.stopPropagation(); openRemoveDialog([task]); },
+      }, icon("trash"))
+    )
+  );
+}
+
+function renderStatistics(task) {
+  const pct = Math.round(ratioOf(task) * 100);
+  const segs = (task.parts?.length ? task.parts : [ratioOf(task)]).map((p) =>
+    el("div", { className: "track" }, el("span", { style: `width:${Math.round(p * 100)}%` }))
+  );
+
+  return el(
+    "div", { className: "statistics" },
+    el("div", {}, el("span", { textContent: "进度" }), el("b", { textContent: `${pct}% (${fmtBytes(task.done)} / ${fmtBytes(task.total)})` })),
+    el("div", {}, el("span", { textContent: "当前速度" }), el("b", { textContent: `${fmtBytes(task.speed)}/s` })),
+    sparklineSvg(task.history),
+    el("div", { className: "segments" }, segs)
+  );
+}
+
+function renderInspector(task) {
+  if (!task) return null;
+  return el(
+    "section",
+    { className: "inspector", "aria-label": "任务详情" },
+    el(
+      "div",
+      { className: "inspector-head" },
+      el("h3", { textContent: task.name }),
+      el("button", { className: "quiet", onClick: () => openRenameDialog(task) }, icon("edit"), "重命名"),
+      task.status !== "done" && el("button", { className: "quiet", onClick: () => openUpdateUrlDialog(task) }, icon("link"), "更新链接"),
+      task.status !== "done" && el("button", { className: "quiet", onClick: () => runSafe(flux.action(task.id, "move_top")) }, icon("arrowUp"), "置顶"),
+      el("button", { className: "quiet", onClick: () => runSafe(flux.action(task.id, "redownload")) }, icon("refresh"), "重下"),
+      el("button", { className: "quiet", onClick: () => openLimitDialog(task) }, icon("gauge"), task.limit ? `${fmtBytes(task.limit)}/s` : "限速"),
+      el("button", { className: "icon", onClick: () => { uiState.inspectId = ""; render(); } }, icon("x"))
+    ),
+    el(
+      "div",
+      { className: "inspector-body" },
+      renderStatistics(task),
+      el(
+        "div",
+        { className: "details" },
+        task.status === "scheduled" && el("div", { className: "scheduled-at" }, icon("clock"), `计划于 ${new Date(task.scheduled).toLocaleString()} 开始`),
+        el(
+          "dl",
+          {},
+          el("dt", { textContent: "下载地址" }),
+          el("dd", {}, el("span", { className: "mono", textContent: task.url })),
+          el("dt", { textContent: "保存路径" }),
+          el("dd", {}, el("span", { className: "mono", textContent: task.path })),
+          el("dt", { textContent: "校验哈希" }),
+          el(
+            "dd",
+            {},
+            task.sha256 || task.md5
+              ? el("span", { className: "mono", textContent: `MD5: ${task.md5 || "—"} | SHA256: ${task.sha256 || "—"}` })
+              : task.status === "done"
+                ? el("button", { className: "link", onClick: () => runSafe(flux.action(task.id, "compute_hash")) }, icon("shield"), "按需计算 MD5 / SHA256")
+                : el("span", { className: "grey", textContent: task.expectedHash ? `期望: ${task.expectedHash}` : "完成后按需计算" })
+          ),
+          task.error && el("dt", { textContent: "错误信息" }),
+          task.error && el("dd", { className: "red", textContent: task.error })
+        )
+      )
+    )
+  );
+}
+
+function renderStatusBar(count, selected) {
+  const data = uiState.data;
+  const postSel = el(
+    "select",
+    {
+      "aria-label": "完成后动作",
+      value: data.settings.postAction || "none",
+      onChange: (e) => runSafe(flux.settings({ ...uiState.data.settings, postAction: e.target.value })),
+    },
+    Object.entries(POST_ACTION_LABELS).map(([k, label]) =>
+      el("option", { value: k, textContent: label, selected: (data.settings.postAction || "none") === k })
+    )
+  );
+
+  return el(
+    "footer",
+    { className: "status" },
+    el("span", { textContent: selected > 0 ? `已选 ${selected} 项` : `共 ${count} 项` }),
+    data.history.some((v) => v > 0) && sparklineSvg(data.history),
+    el("strong", {}, icon("arrowDown"), `${fmtBytes(data.speed)}/s`),
+    el("span", { className: "space" }),
+    data.postActionSeconds && el(
+      "button",
+      {
+        className: "quiet red",
+        onClick: () => runSafe(flux.settings({ ...uiState.data.settings, postAction: "none" })),
+      },
+      icon("power"),
+      `${data.postActionSeconds} 秒后执行动作 · 点击取消`
+    ),
+    postSel,
+    el(
+      "button",
+      { className: "quiet", onClick: () => openLimitDialog(null) },
+      icon("gauge"),
+      data.settings.limit ? `${fmtBytes(data.settings.limit)}/s` : "不限速"
+    )
+  );
+}
+
+const rendered = {};
+
+// A progress event changes numbers and bars. Keep inputs, scroll containers and
+// row actions mounted so a live download cannot interrupt typing or a click.
+function render() {
+  const root = document.getElementById("root");
+  const { tasks, settings, integration } = uiState.data;
+  applyTheme(settings.theme);
+  const list = filteredTasks();
+  const visibleIds = new Set(list.map((t) => t.id));
+  const selectedList = list.filter((t) => uiState.selected.has(t.id));
+  const inspectTask = list.find((t) => t.id === uiState.inspectId);
+
+  let main = document.getElementById("tasks");
+  if (!main) {
+    main = el("main", { id: "tasks", tabindex: "-1" }, renderToolbar(), el("div", { className: "content" }));
+    root.replaceChildren(el("aside"), el("div", { className: "scrim", onClick: () => toggleNav(false) }), main);
+  }
+  const sidebar = root.querySelector("aside");
+  const navKey = JSON.stringify([uiState.view, settings.categories, integration, tasks.map(t => [t.status, t.category])]);
+  if (rendered.nav !== navKey) {
+    const previous = sidebar.querySelector("[aria-current]")?.offsetTop;
+    const next = renderSidebar();
+    rendered.nav = navKey;
+    const scroll = sidebar.querySelector("nav")?.scrollTop || 0;
+    const hadFocus = sidebar.contains(document.activeElement);
+    sidebar.replaceWith(next);
+    next.querySelector("nav").scrollTop = scroll;
+    const current = next.querySelector("[aria-current]");
+    if (hadFocus) current?.focus({ preventScroll: true });
+    if (current && previous != null && previous !== current.offsetTop && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      current.animate([{ transform: `translateY(${previous - current.offsetTop}px)` }, { transform: "none" }],
+        { duration: 240, easing: "cubic-bezier(.2,.8,.2,1)", pseudoElement: "::before" });
+    }
+  }
+  const label = VIEWS.find(v => v.key === uiState.view)?.label || uiState.view;
+  main.querySelector("h1").textContent = uiState.view === "all" ? "全部任务" : label;
+  main.querySelector("#start-all").disabled = !tasks.some(t => ["paused", "error"].includes(t.status));
+  main.querySelector("#pause-all").disabled = !tasks.some(t => ["running", "queued"].includes(t.status));
+  const search = main.querySelector("input[type=search]");
+  if (search.value !== uiState.query) search.value = uiState.query;
+
+  const content = main.querySelector(".content");
+  const filter = JSON.stringify([uiState.view, uiState.query, uiState.sort]);
+  const changedView = rendered.filter !== filter;
+  const layout = JSON.stringify([filter, uiState.bannerError, uiState.inspectId, [...uiState.selected],
+    list.map(t => [t.id, t.status, t.name, t.category, t.priority, t.hasHeaders, t.error]),
+    inspectTask && [inspectTask.url, inspectTask.path, inspectTask.limit, inspectTask.md5, inspectTask.sha256, inspectTask.expectedHash, inspectTask.scheduled]]);
+  if (rendered.layout !== layout) {
+    const oldList = content.querySelector(".list");
+    const scroll = changedView ? 0 : oldList?.scrollTop || 0;
+    const focused = document.activeElement;
+    const rowId = focused.closest(".row")?.dataset.id;
+    const control = focused.getAttribute("aria-label") || focused.title;
+    const openDetails = rendered.inspected !== inspectTask?.id;
+    const body = renderContent(list, visibleIds, selectedList, inspectTask);
+    content.replaceChildren(...body);
+    rendered.layout = layout;
+    rendered.filter = filter;
+    rendered.inspected = inspectTask?.id;
+    const box = content.querySelector(".list");
+    if (box) box.scrollTop = scroll;
+    if (control && !focused.isConnected) {
+      const area = rowId ? content.querySelector(`[data-id="${CSS.escape(rowId)}"]`) : content;
+      area?.querySelector(`[aria-label="${CSS.escape(control)}"],[title="${CSS.escape(control)}"]`)?.focus({ preventScroll: true });
+    }
+    if (openDetails && inspectTask) {
+      content.querySelector(".active")?.scrollIntoView({ block: "nearest" });
+      enter(content.querySelector(".inspector"), 8);
+    }
+    if (changedView && focused !== search) enter(box || content.querySelector(".empty"), 5);
+  } else if (inspectTask) {
+    content.querySelector(".statistics").replaceWith(renderStatistics(inspectTask));
+  }
+  const rows = content.querySelectorAll(".row[data-id]");
+  list.forEach((task, i) => updateProgress(rows[i], task));
+  const footer = main.querySelector(".status");
+  const statusKey = [list.length, selectedList.length, settings.limit, settings.postAction, uiState.data.postActionSeconds].join("/");
+  if (rendered.status !== statusKey) {
+    const status = renderStatusBar(list.length, selectedList.length);
+    if (footer) footer.replaceWith(status);
+    else main.append(status);
+    rendered.status = statusKey;
+  } else {
+    const speed = footer.querySelector("strong");
+    speed.lastChild.textContent = `${fmtBytes(uiState.data.speed)}/s`;
+    const chart = footer.querySelector(".chart");
+    if (uiState.data.history.some(v => v > 0)) {
+      const next = sparklineSvg(uiState.data.history);
+      if (chart) chart.replaceWith(next);
+      else speed.before(next);
+    } else chart?.remove();
+  }
+
+  const offer = uiState.data.offers[0];
+  if (offer && !document.querySelector("dialog[open]")) openAddDialog("", offer);
+}
+
+function enter(element, y) {
+  if (!element || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  element.animate([{ opacity: 0.45, transform: `translateY(${y}px)` }, { opacity: 1, transform: "none" }],
+    { duration: 210, easing: "cubic-bezier(.2,.8,.2,1)" });
+}
+
+function renderContent(list, visibleIds, selectedList, inspectTask) {
+  const mainChildren = [];
+  if (uiState.bannerError) {
+    mainChildren.push(
+      el(
+        "div",
+        { className: "banner" },
+        el("span", { className: "red", textContent: uiState.bannerError }),
+        el("button", { className: "icon", onClick: () => { uiState.bannerError = ""; render(); } }, icon("x"))
+      )
+    );
+  }
+
+  if (list.length > 0) {
+    const commands = selectedList.length > 0 && el(
+      "div",
+      { className: "commands" },
+      el("span", { textContent: `已选 ${selectedList.length} 项` }),
+      el("button", { className: "quiet", onClick: () => runSafe(Promise.all(selectedList.map((t) => flux.action(t.id, "resume")))) }, icon("play"), "继续"),
+      el("button", { className: "quiet", onClick: () => runSafe(Promise.all(selectedList.map((t) => flux.action(t.id, "pause")))) }, icon("pause"), "暂停"),
+      el("button", { className: "quiet", onClick: () => copyExportUrls(selectedList) }, icon("link"), "复制链接"),
+      el("button", { className: "quiet red", onClick: () => openRemoveDialog(selectedList) }, icon("trash"), "移除")
+    );
+
+    const allChecked = selectedList.length > 0 && selectedList.length === list.length;
+    const head = el(
+      "div",
+      { className: "row table-head" },
+      el("input", {
+        type: "checkbox",
+        checked: allChecked,
+        "aria-label": "全选任务",
+        onChange: (e) => {
+          uiState.selected.clear();
+          if (e.target.checked) for (const id of visibleIds) uiState.selected.add(id);
+          render();
+        },
+      }),
+      el("span", { textContent: "文件名" }),
+      el("span", { textContent: "进度" }),
+      el("span", { className: "rate", textContent: "速度" }),
+      el("span", { className: "eta", textContent: "剩余时间" }),
+      el("span", { textContent: "操作" })
+    );
+
+    head.querySelector("input").indeterminate = selectedList.length > 0 && !allChecked;
+    const listBox = el("div", { className: "list" }, head, list.map(renderTaskRow));
+    mainChildren.push(el("div", { className: "workspace" }, commands, listBox, renderInspector(inspectTask)));
+  } else {
+    mainChildren.push(
+      el("section", { className: "empty" },
+        uiState.query
+          ? [icon("searchX"), el("h2", { textContent: "未找到匹配的任务" }), el("button", { onClick: () => { uiState.query = ""; render(); } }, "清除搜索")]
+          : [el("div", { className: "inbox", "aria-hidden": "true" }, el("span"), el("span"), icon("download")),
+             el("h2", { textContent: "暂无下载任务" }),
+             el("button", { onClick: () => runSafe(flux.paste().then((txt) => openAddDialog(txt))) }, icon("paste"), "粘贴链接 / 拖拽链接到这里")]
+      )
+    );
+  }
+  return mainChildren;
+}
+
+function copyExportUrls(tasks) {
+  const txt = tasks.map((t) => t.url).join("\n");
+  navigator.clipboard?.writeText(txt).catch(() => {});
+}
+
+function showModal(buildFn) {
+  document.querySelectorAll("dialog").forEach((d) => d.remove());
+  const dlg = el("dialog");
+  const close = () => {
+    dlg.close();
+    dlg.remove();
+  };
+  dlg.addEventListener("cancel", (e) => {
+    e.preventDefault();
+    close();
+  });
+  dlg.append(buildFn(close));
+  document.body.append(dlg);
+  dlg.setAttribute("aria-label", dlg.querySelector("h2").textContent);
+  dlg.showModal();
+  enter(dlg, 8);
+}
+
+function openAddDialog(initialText = "", offer = null) {
+  const s = uiState.data.settings;
+  showModal((close) => {
+    const urlsArea = el("textarea", {
+      "aria-label": "下载地址",
+      rows: 3,
+      placeholder: "每行一个 HTTP/HTTPS 链接，支持通配符如 https://a.b/part_[01-10].zip",
+      value: offer ? offer.url : initialText,
+    });
+    const nameInput = el("input", { type: "text", placeholder: "留空自动从链接或响应头识别", value: offer ? offer.name : "" });
+    const folderInput = el("input", { type: "text", value: s.folder });
+    const threadsInput = el("input", { type: "number", min: 1, max: 32, value: s.threads });
+    const limitInput = el("input", { type: "number", min: 0, placeholder: "KB/s，0 为不限速", value: 0 });
+    const schedInput = el("input", { type: "datetime-local" });
+    const hashInput = el("input", { type: "text", placeholder: "可选：32 位 MD5 或 64 位 SHA256" });
+    const refererInput = el("input", { type: "text", placeholder: "可选 Referer" });
+    const uaInput = el("input", { type: "text", placeholder: "可选 User-Agent" });
+    const cookieInput = el("input", { type: "text", placeholder: "可选 Cookie" });
+    const extraHeadersArea = el("textarea", { rows: 2, placeholder: "额外请求头，每行 Key: Value" });
+    const hlsSelect = el("select", { "aria-label": "清晰度", style: "display:none" });
+    const rememberCheck = el("input", { type: "checkbox" });
+    const errBox = el("div", { role: "alert" });
+
+    const parseHeaders = () => {
+      const h = {};
+      if (refererInput.value.trim()) h.Referer = refererInput.value.trim();
+      if (uaInput.value.trim()) h["User-Agent"] = uaInput.value.trim();
+      if (cookieInput.value.trim()) h.Cookie = cookieInput.value.trim();
+      for (const line of extraHeadersArea.value.split(/\r?\n/)) {
+        const idx = line.indexOf(":");
+        if (idx > 0) {
+          const k = line.slice(0, idx).trim();
+          const v = line.slice(idx + 1).trim();
+          if (k && v) h[k] = v;
+        }
+      }
+      return Object.keys(h).length ? h : null;
+    };
+
+    const probeBtn = el("button", {
+      type: "button",
+      className: "link",
+      textContent: "探测 m3u8 清晰度",
+      onClick: async () => {
+        errBox.textContent = "";
+        const firstUrl = urlsArea.value.trim().split(/\r?\n/)[0];
+        if (!firstUrl) return;
+        probeBtn.disabled = true;
+        try {
+          const variants = await flux.probeHls(firstUrl, parseHeaders());
+          hlsSelect.replaceChildren();
+          if (!variants.length) {
+            errBox.textContent = "该 m3u8 为单清晰度流，将直接下载";
+            hlsSelect.style.display = "none";
+          } else {
+            for (const v of variants) {
+              hlsSelect.append(el("option", { value: String(v.index), textContent: `${v.resolution || "自动"} · ${Math.round(v.bandwidth / 1000)} kbps` }));
+            }
+            hlsSelect.style.display = "block";
+          }
+        } catch (e) {
+          errBox.textContent = String(e);
+        } finally {
+          probeBtn.disabled = false;
+        }
+      },
+    });
+
+    const form = el(
+      "form",
+      {
+        onSubmit: async (e) => {
+          e.preventDefault();
+          errBox.textContent = "";
+          const rawLines = urlsArea.value.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+          if (!rawLines.length) {
+            errBox.textContent = "请输入至少一个下载地址";
+            return;
+          }
+          try {
+            const expanded = offer ? [offer.url] : await flux.expandUrls(rawLines);
+            const schedMs = schedInput.value ? new Date(schedInput.value).getTime() : 0;
+            const limitBps = Math.max(0, Number(limitInput.value || 0)) * 1024;
+            const customHdrs = parseHeaders();
+            const hlsVariant = hlsSelect.style.display !== "none" ? Number(hlsSelect.value) : null;
+            const inputs = expanded.map((url, idx) => ({
+              url,
+              name: idx === 0 && expanded.length === 1 && nameInput.value.trim() ? nameInput.value.trim() : null,
+              folder: folderInput.value.trim(),
+              threads: Number(threadsInput.value || s.threads),
+              limit: limitBps,
+              scheduled: schedMs > Date.now() ? schedMs : 0,
+              expectedHash: expanded.length === 1 && hashInput.value.trim() ? hashInput.value.trim() : null,
+              headers: customHdrs,
+              offerId: offer ? offer.id : null,
+              remember: offer ? rememberCheck.checked : null,
+              hlsVariant,
+            }));
+            await flux.add(inputs);
+            close();
+          } catch (err) {
+            errBox.textContent = String(err);
+          }
+        },
+      },
+      el("header", {}, el("h2", { textContent: offer ? `接管来自浏览器的下载` : "新建下载任务" }), el("button", { type: "button", className: "icon", onClick: () => { if (offer) flux.dismiss(offer.id, "fallback"); close(); } }, icon("x"))),
+      el(
+        "div",
+        { className: "fields" },
+        el(
+          "div",
+          {},
+          el(
+            "div",
+            { className: "caption" },
+            el("span", { textContent: "下载地址" }),
+            !offer && el("button", { type: "button", className: "link", onClick: () => flux.paste().then((t) => { urlsArea.value = t; }) }, icon("paste"), "粘贴"),
+            probeBtn
+          ),
+          urlsArea,
+          hlsSelect
+        ),
+        el(
+          "div",
+          { className: "columns" },
+          el("label", {}, "文件名", nameInput),
+          el("label", {}, el("span", { className: "inline-row" }, "保存目录", el("button", { type: "button", className: "link", onClick: async () => { const p = await flux.pickFolder(); if (p) folderInput.value = p; } }, "选择")), folderInput)
+        ),
+        el(
+          "div",
+          { className: "columns" },
+          el("label", {}, "线程数 (1-32)", threadsInput),
+          el("label", {}, "单任务限速 (KB/s)", limitInput)
+        ),
+        el(
+          "div",
+          { className: "columns" },
+          el("label", {}, "定时启动（可选）", schedInput),
+          el("label", {}, "期望哈希 MD5 / SHA256", hashInput)
+        ),
+        el(
+          "details",
+          {},
+          el("summary", { textContent: "自定义请求头 (Referer / Cookie / UA)" }),
+          el("div", { className: "sub-fields" },
+            el("label", {}, "Referer", refererInput),
+            el("label", {}, "User-Agent", uaInput),
+            el("label", {}, "Cookie", cookieInput),
+            el("label", {}, "其他请求头", extraHeadersArea)
+          )
+        ),
+        offer && offer.source !== "clipboard" && el("label", { className: "check" }, rememberCheck, "以后直接接管浏览器下载，不再弹窗确认")
+      ),
+      errBox,
+      el(
+        "footer",
+        {},
+        offer && el("button", { type: "button", onClick: () => { flux.dismiss(offer.id, "fallback"); close(); } }, "交回浏览器"),
+        el("button", { type: "button", onClick: () => { if (offer) flux.dismiss(offer.id, "cancel"); close(); } }, "取消"),
+        el("button", { type: "submit", className: "primary", textContent: "开始下载" })
+      )
+    );
+    return form;
+  });
+}
+
+function openRemoveDialog(tasks) {
+  showModal((close) => {
+    const deleteFile = el("input", { type: "checkbox" });
+    return el(
+      "form",
+      {
+        onSubmit: async (e) => {
+          e.preventDefault();
+          const kind = deleteFile.checked ? "remove_with_file" : "remove";
+          await runSafe(Promise.all(tasks.map((t) => flux.action(t.id, kind))));
+          for (const t of tasks) uiState.selected.delete(t.id);
+          close();
+        },
+      },
+      el("header", {}, el("h2", { textContent: `移除 ${tasks.length} 个任务` }), el("button", { type: "button", className: "icon", onClick: close }, icon("x"))),
+      el(
+        "div",
+        { className: "fields" },
+        el("p", { textContent: tasks.length === 1 ? `确定移除「${tasks[0].name}」？` : `确定移除选中的 ${tasks.length} 个任务？` }),
+        el("label", { className: "check" }, deleteFile, "同时将本地已下载文件移至回收站")
+      ),
+      el("footer", {}, el("button", { type: "button", onClick: close }, "取消"), el("button", { type: "submit", className: "danger", textContent: "确定移除" }))
+    );
+  });
+}
+
+function openRenameDialog(task) {
+  showModal((close) => {
+    const input = el("input", { type: "text", value: task.name });
+    const err = el("div", { role: "alert" });
+    return el(
+      "form",
+      {
+        onSubmit: async (e) => {
+          e.preventDefault();
+          try {
+            await flux.rename(task.id, input.value);
+            close();
+          } catch (ex) {
+            err.textContent = String(ex);
+          }
+        },
+      },
+      el("header", {}, el("h2", { textContent: "重命名任务" }), el("button", { type: "button", className: "icon", onClick: close }, icon("x"))),
+      el("div", { className: "fields" }, el("label", {}, "新文件名", input)),
+      err,
+      el("footer", {}, el("button", { type: "button", onClick: close }, "取消"), el("button", { type: "submit", className: "primary", textContent: "保存" }))
+    );
+  });
+}
+
+function openUpdateUrlDialog(task) {
+  showModal((close) => {
+    const urlInput = el("input", { type: "url", value: task.url });
+    const cookieInput = el("input", { type: "text", placeholder: "可选更新 Cookie" });
+    const refererInput = el("input", { type: "text", placeholder: "可选更新 Referer" });
+    const err = el("div", { role: "alert" });
+    return el(
+      "form",
+      {
+        onSubmit: async (e) => {
+          e.preventDefault();
+          const headers = {};
+          if (cookieInput.value.trim()) headers.Cookie = cookieInput.value.trim();
+          if (refererInput.value.trim()) headers.Referer = refererInput.value.trim();
+          try {
+            await flux.updateUrl(task.id, urlInput.value, Object.keys(headers).length ? headers : null);
+            close();
+          } catch (ex) {
+            err.textContent = String(ex);
+          }
+        },
+      },
+      el("header", {}, el("h2", { textContent: "更新下载地址" }), el("button", { type: "button", className: "icon", onClick: close }, icon("x"))),
+      el(
+        "div",
+        { className: "fields" },
+        el("div", { className: "summary", textContent: "适用于网盘/CDN 签名过期。若新链接返回的文件大小与校验标识一致，将自动保留已下载分片续传。" }),
+        el("label", {}, "新下载地址", urlInput),
+        el("label", {}, "Cookie（可选）", cookieInput),
+        el("label", {}, "Referer（可选）", refererInput)
+      ),
+      err,
+      el("footer", {}, el("button", { type: "button", onClick: close }, "取消"), el("button", { type: "submit", className: "primary", textContent: "更新并续传" }))
+    );
+  });
+}
+
+function openLimitDialog(task) {
+  showModal((close) => {
+    const curBps = task ? task.limit : uiState.data.settings.limit;
+    const input = el("input", { type: "number", min: 0, value: Math.round((curBps || 0) / 1024) });
+    const err = el("div", { role: "alert" });
+    return el(
+      "form",
+      {
+        onSubmit: async (e) => {
+          e.preventDefault();
+          const bps = Math.max(0, Number(input.value || 0)) * 1024;
+          try {
+            if (task) await flux.tune(task.id, bps);
+            else await flux.settings({ ...uiState.data.settings, limit: bps });
+            close();
+          } catch (ex) {
+            err.textContent = String(ex);
+          }
+        },
+      },
+      el("header", {}, el("h2", { textContent: task ? `单任务限速 · ${task.name}` : "全局限速" }), el("button", { type: "button", className: "icon", onClick: close }, icon("x"))),
+      el("div", { className: "fields" }, el("label", {}, "限速上限（KB/s，0 为不限速）", input)),
+      err,
+      el("footer", {}, el("button", { type: "button", onClick: close }, "取消"), el("button", { type: "submit", className: "primary", textContent: "应用" }))
+    );
+  });
+}
+
+function openSettingsDialog(focusSection = "") {
+  const s = uiState.data.settings;
+  showModal((close) => {
+    const folder = el("input", { type: "text", value: s.folder });
+    const autoCategory = el("input", { type: "checkbox", checked: s.autoCategory });
+    const threads = el("input", { type: "number", min: 1, max: 32, value: s.threads });
+    const concurrent = el("input", { type: "number", min: 1, max: 20, value: s.concurrent });
+    const retries = el("input", { type: "number", min: 0, max: 20, value: s.retries });
+    const limit = el("input", { type: "number", min: 0, value: Math.round((s.limit || 0) / 1024) });
+    const proxy = el("input", { type: "text", value: s.proxy, placeholder: "system / direct / http://... / socks5://..." });
+    const theme = el(
+      "select",
+      { value: s.theme },
+      [["system", "跟随系统"], ["light", "浅色"], ["dark", "深色"]].map(([v, t]) =>
+        el("option", { value: v, textContent: t, selected: s.theme === v })
+      )
+    );
+    const clipboard = el("input", { type: "checkbox", checked: s.clipboard });
+    const clipboardExts = el("input", { type: "text", value: s.clipboardExts, placeholder: "* 或空格分隔后缀如 zip exe mp4" });
+    const autoStart = el("input", { type: "checkbox", checked: s.autoStart });
+    const notify = el("input", { type: "checkbox", checked: s.notify });
+    const confirm = el("input", { type: "checkbox", checked: s.confirm });
+
+    const catInputs = (s.categories || []).map((c) => ({
+      name: c.name,
+      input: el("input", { type: "text", value: (c.extensions || []).join(" ") }),
+    }));
+
+    const regStatus = el("span", {
+      className: uiState.data.integration ? "green" : "grey",
+      textContent: uiState.data.integration ? "已注册宿主" : "未注册",
+    });
+    const err = el("div", { role: "alert" });
+
+    return el(
+      "form",
+      {
+        onSubmit: async (e) => {
+          e.preventDefault();
+          err.textContent = "";
+          try {
+            await flux.settings({
+              ...s,
+              folder: folder.value.trim(),
+              autoCategory: autoCategory.checked,
+              categories: catInputs.map((c) => ({
+                name: c.name,
+                extensions: c.input.value.trim().split(/[\s,，;；]+/).filter(Boolean),
+              })),
+              threads: Number(threads.value),
+              concurrent: Number(concurrent.value),
+              retries: Number(retries.value),
+              limit: Math.max(0, Number(limit.value || 0)) * 1024,
+              proxy: proxy.value.trim(),
+              theme: theme.value,
+              clipboard: clipboard.checked,
+              clipboardExts: clipboardExts.value.trim(),
+              autoStart: autoStart.checked,
+              notify: notify.checked,
+              confirm: confirm.checked,
+            });
+            close();
+          } catch (ex) {
+            err.textContent = String(ex);
+          }
+        },
+      },
+      el("header", {}, el("h2", { textContent: "设置" }), el("button", { type: "button", className: "icon", onClick: close }, icon("x"))),
+      el(
+        "div",
+        { className: "fields" },
+        el("label", {}, el("span", { className: "inline-row" }, "默认保存目录", el("button", { type: "button", className: "link", onClick: async () => { const p = await flux.pickFolder(); if (p) folder.value = p; } }, "选择")), folder),
+        el("label", { className: "check" }, autoCategory, "按文件类型自动归类子目录"),
+        el("div", { className: "columns" }, el("label", {}, "单任务线程数 (1-32)", threads), el("label", {}, "同时下载数 (1-20)", concurrent)),
+        el("div", { className: "columns" }, el("label", {}, "重试次数 (0-20)", retries), el("label", {}, "全局限速 (KB/s)", limit)),
+        el("div", { className: "columns" }, el("label", {}, "代理 (system / direct / socks5://)", proxy), el("label", {}, "主题外观", theme)),
+        el("label", { className: "check" }, confirm, "浏览器接管下载前弹窗确认"),
+        el("label", { className: "check" }, notify, "下载完成或失败时发送系统通知"),
+        el("label", { className: "check" }, autoStart, "开机自动静默启动至托盘"),
+        el("label", { className: "check" }, clipboard, "监听剪贴板中的下载链接"),
+        el("label", {}, "剪贴板匹配后缀（* 为全部链接）", clipboardExts),
+        el(
+          "details",
+          { open: focusSection === "integration" },
+          el("summary", { textContent: "浏览器扩展与宿主集成" }),
+          el("div", { className: "sub-fields" },
+            el("div", { className: "summary" }, regStatus, el("span", { className: "space" }),
+              el("button", {
+                type: "button",
+                onClick: async () => {
+                  try {
+                    const list = await flux.registerHost();
+                    regStatus.className = "green";
+                    regStatus.textContent = `已注册: ${list.join(", ")}`;
+                  } catch (ex) {
+                    err.textContent = String(ex);
+                  }
+                },
+              }, "一键注册宿主"),
+              el("button", { type: "button", onClick: () => runSafe(flux.openExtension()) }, "打开扩展目录")
+            )
+          )
+        ),
+        el(
+          "details",
+          {},
+          el("summary", { textContent: "自定义分类规则" }),
+          el("div", { className: "sub-fields" }, catInputs.map((c) => el("div", { className: "cat-row" }, el("span", { textContent: c.name }), c.input)))
+        )
+      ),
+      err,
+      el("footer", {}, el("button", { type: "button", onClick: close }, "取消"), el("button", { type: "submit", className: "primary", textContent: "保存设置" }))
+    );
+  });
+}
+
+// Drag-and-drop URLs or .txt files onto the window
+let dragDepth = 0;
+let dropOverlay = null;
+window.addEventListener("dragenter", (e) => {
+  e.preventDefault();
+  dragDepth++;
+  if (!dropOverlay) {
+    dropOverlay = el("div", { className: "drop-overlay", textContent: "松开即可导入下载链接" });
+    document.body.append(dropOverlay);
+  }
+});
+window.addEventListener("dragover", (e) => e.preventDefault());
+window.addEventListener("dragleave", () => {
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0 && dropOverlay) {
+    dropOverlay.remove();
+    dropOverlay = null;
+  }
+});
+window.addEventListener("drop", async (e) => {
+  e.preventDefault();
+  dragDepth = 0;
+  if (dropOverlay) {
+    dropOverlay.remove();
+    dropOverlay = null;
+  }
+  const text = e.dataTransfer?.getData("text/uri-list") || e.dataTransfer?.getData("text/plain") || "";
+  if (text.trim()) {
+    openAddDialog(text.trim());
+    return;
+  }
+  const file = e.dataTransfer?.files?.[0];
+  if (file && /\.txt$/i.test(file.name)) {
+    const content = await file.text();
+    openAddDialog(content.trim());
+  }
+});
+
+// Ctrl+N shortcut
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") toggleNav(false);
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
+    e.preventDefault();
+    if (uiState.data) openAddDialog("");
+  }
+});
+
+async function bootstrap() {
+  await flux.onState((snap) => {
+    uiState.data = snap;
+    render();
+  });
+  uiState.data = await flux.getState();
+  render();
+}
+
+bootstrap();

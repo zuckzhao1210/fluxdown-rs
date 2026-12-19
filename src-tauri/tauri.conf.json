@@ -1,0 +1,48 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "FluxDown",
+  "mainBinaryName": "FluxDown",
+  "version": "2.0.0",
+  "identifier": "com.fluxdown.desktop",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "FluxDown",
+        "width": 1160,
+        "height": 760,
+        "minWidth": 890,
+        "minHeight": 590,
+        "decorations": false,
+        "visible": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/icon.ico"
+    ],
+    "resources": {
+      "../extension": "resources/extension",
+      "../bridge": "resources/bridge"
+    },
+    "windows": {
+      "nsis": {
+        "installerHooks": "nsis/hooks.nsh",
+        "compression": "lzma",
+        "languages": ["SimpChinese", "English"]
+      }
+    }
+  }
+}

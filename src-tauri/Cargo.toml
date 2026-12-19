@@ -1,0 +1,68 @@
+[package]
+name = "fluxdown"
+version = "2.0.0"
+description = "FluxDown 多线程下载器 (Rust + Tauri v2)"
+authors = ["Zuck Zhao"]
+license = "MIT"
+repository = "https://github.com/zuckzhao1210/fluxdown-rs"
+homepage = "https://github.com/zuckzhao1210/fluxdown-rs"
+edition = "2021"
+
+[lib]
+name = "fluxdown_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png", "image-ico"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-notification = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "fs", "macros"] }
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "http2", "socks", "stream", "gzip", "brotli", "deflate"] }
+futures-util = { version = "0.3", default-features = false }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+sha2 = "0.10"
+md-5 = "0.10"
+aes = "0.8"
+cbc = "0.1"
+cipher = "0.4"
+hex = "0.4"
+base64 = "0.22"
+percent-encoding = "2"
+bytes = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "ApplicationModel_DataTransfer",
+  "Foundation",
+  "Storage_Streams",
+  "Win32_UI_Shell",
+] }
+windows-collections = "0.3"
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Security_Cryptography",
+  "Win32_Networking_WinHttp",
+  "Win32_Storage_FileSystem",
+  "Win32_System_DataExchange",
+  "Win32_System_Memory",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Power",
+  "Win32_System_Com",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
