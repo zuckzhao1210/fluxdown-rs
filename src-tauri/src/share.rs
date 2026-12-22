@@ -74,7 +74,9 @@ mod tests {
         let view = file_package(&path).await?.GetView()?;
         let items = view.GetStorageItemsAsync()?.await?;
         assert_eq!(items.Size()?, 1);
-        assert_eq!(items.GetAt(0)?.Path()?, HSTRING::from(path.as_os_str()));
+        // WinRT expands 8.3 aliases that can appear in the runner's TEMP path.
+        let shared = PathBuf::from(items.GetAt(0)?.Path()?.to_os_string());
+        assert_eq!(shared.canonicalize().unwrap(), path.canonicalize().unwrap());
         assert_eq!(view.Properties()?.Title()?, HSTRING::from(name.as_str()));
         assert!(!view.Contains(&StandardDataFormats::Text()?)?);
         assert!(!view.Contains(&StandardDataFormats::WebLink()?)?);
