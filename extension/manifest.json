@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "FluxDown",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "minimum_chrome_version": "106",
   "description": "用 FluxDown 接管浏览器下载，保存网页视频。",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmLR/ZACYKgVAuRxxUZCmRL31IOuf25ulMjoPPO/pHdgmnnzBqhHysg/ZSMDUApguIN7lPEuxHAkWSlx4kG6C057CTP9FZXvufZIeqxs0FIbm+sOrxT6660IBiyBCDxwurV3e50HY59kJ98mU+7GxldZkK5hp2Uvz18omhQEuhhsiPRynPAl5oLMCi68BZfR6BSzZ8uwtQX47SsSUbTE5oIQ/aZCXqe2jyW+B8q5n/2MdveouK9cOlCJ1KrSlAou48jc/M3h8SiRZTtMDLYYwwszinXtXLCI5wwUy/sS+WWZazkxG7wNdW9RfOesMWb0BCjnvfxG3Dpwqb1F9SAbpDwIDAQAB",

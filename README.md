@@ -1,4 +1,4 @@
-# FluxDown RS
+# <img src="ui/icon.png" width="36" height="36" alt=""> FluxDown RS
 
 <p align="center">
   <strong>轻量、高性能的 Windows 多线程下载器（Rust + Tauri v2）</strong><br>
@@ -43,14 +43,14 @@
 
 ### 1. 安装桌面客户端（二选一）
 
-- **安装版（推荐）**：下载 `FluxDown_2.0.0_x64-setup.exe` 并运行。安装程序会自动配置好 Native Messaging Host 桥接，开箱即用。
-- **便携版**：下载 `FluxDown_2.0.0_windows_x64_portable.zip` 解压到任意目录后运行 `FluxDown.exe`。如需配合浏览器扩展使用，可在应用内或命令行执行 `FluxDown.exe --register-host` 注册桥接。
+- 下载 [Windows x64 安装版](https://github.com/zuckzhao1210/fluxdown-rs/releases/download/v2.0.1/FluxDown_2.0.1_x64-setup.exe) 并运行。安装程序会自动注册 Native Messaging Host。
+- 下载 [Windows x64 便携版](https://github.com/zuckzhao1210/fluxdown-rs/releases/download/v2.0.1/FluxDown_2.0.1_windows_x64_portable.zip)，解压后运行 `FluxDown.exe`。如需配合浏览器扩展使用，可在应用内或命令行执行 `FluxDown.exe --register-host` 注册桥接。
 
 > 系统要求：Windows 10 / 11 (x64)，需已安装 Microsoft Edge WebView2 Runtime（Windows 11 默认内置）。
 
 ### 2. 安装浏览器扩展（Chrome / Edge）
 
-1. 从 [Releases 页面](https://github.com/zuckzhao1210/fluxdown-rs/releases) 下载 `FluxDown-Extension_1.0.3.zip` 并解压到固定目录（或直接使用客户端安装目录下的 `resources\extension` 文件夹）。
+1. 下载 [FluxDown 浏览器扩展 v1.0.4](https://github.com/zuckzhao1210/fluxdown-rs/releases/download/v2.0.1/FluxDown-Extension_1.0.4.zip) 并解压到固定目录，也可以直接使用客户端安装目录下的 `resources\extension` 文件夹。
 2. 打开浏览器的扩展管理页面：
    - Chrome：`chrome://extensions/`
    - Edge：`edge://extensions/`
