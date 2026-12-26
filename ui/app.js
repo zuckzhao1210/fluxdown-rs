@@ -21,7 +21,10 @@ const flux = {
   paste: () => core.invoke("read_clipboard"),
   expandUrls: (lines) => core.invoke("expand_urls", { lines }),
   probeHls: (url, headers) => core.invoke("probe_hls", { url, headers }),
+  aboutInfo: () => core.invoke("get_about_info"),
+  openExternal: (url) => core.invoke("open_external", { url }),
   onState: (cb) => eventApi.listen("state", (e) => cb(e.payload), { target: "main" }),
+  onOpenAbout: (cb) => eventApi.listen("open-about", () => cb(), { target: "main" }),
 };
 
 const CAT_META = {
@@ -253,7 +256,14 @@ function renderSidebar() {
           textContent: data.integration ? "已连接" : "未注册",
         })
       ),
-      el("button", { onClick: () => openSettingsDialog() }, icon("settings"), "设置")
+      el("button", { onClick: () => openSettingsDialog() }, icon("settings"), "设置"),
+      el(
+        "button",
+        { onClick: () => openAboutDialog(), title: "关于 FluxDown 与开源证书 (F1)" },
+        icon("info"),
+        "关于",
+        el("small", { className: "mono-tag", textContent: data.version ? `v${data.version}` : "" })
+      )
     )
   );
 }
@@ -630,8 +640,8 @@ function renderStatusBar(count, selected) {
 
 const rendered = {};
 
-function buildNavKey(tasks, settings, integration, deletedLen) {
-  let k = `${uiState.view}|${integration}|${deletedLen}|`;
+function buildNavKey(tasks, settings, integration, deletedLen, version) {
+  let k = `${uiState.view}|${integration}|${deletedLen}|${version || ""}|`;
   for (const c of settings.categories || []) k += `${c.name}:${(c.extensions || []).join(",")};`;
   for (const t of tasks) k += `${t.status[0]}${t.category};`;
   return k;
@@ -668,7 +678,7 @@ function render() {
     root.replaceChildren(el("aside"), el("div", { className: "scrim", onClick: () => toggleNav(false) }), main);
   }
   const sidebar = root.querySelector("aside");
-  const navKey = buildNavKey(tasks, settings, integration, uiState.data.deleted?.length || 0);
+  const navKey = buildNavKey(tasks, settings, integration, uiState.data.deleted?.length || 0, uiState.data.version);
   if (rendered.nav !== navKey) {
     const previous = sidebar.querySelector("[aria-current]")?.offsetTop;
     const next = renderSidebar();
@@ -1256,6 +1266,185 @@ function openLimitDialog(task) {
   });
 }
 
+const OSS_CREDITS = [
+  { name: "Tauri v2 & Plugins", role: "原生桌面应用框架、对话框、单实例与系统通知", license: "MIT / Apache-2.0", url: "https://github.com/tauri-apps/tauri" },
+  { name: "Tokio & Bytes", role: "多线程异步 I/O 运行时、同步原语与零拷贝字节缓冲", license: "MIT", url: "https://github.com/tokio-rs/tokio" },
+  { name: "Reqwest & Hyper", role: "异步 HTTP/1.1 & HTTP/2 客户端、连接池与 SOCKS 代理", license: "MIT / Apache-2.0", url: "https://github.com/seanmonstar/reqwest" },
+  { name: "Futures-rs", role: "异步并发流与有界任务集调度 (FuturesUnordered)", license: "MIT / Apache-2.0", url: "https://github.com/rust-lang/futures-rs" },
+  { name: "Serde & Serde JSON", role: "配置、任务快照与 Native Messaging JSON 序列化", license: "MIT / Apache-2.0", url: "https://github.com/serde-rs/serde" },
+  { name: "RustCrypto (SHA2 / MD5 / AES / CBC)", role: "文件完整性校验与 HLS AES-128-CBC 媒体分片解密", license: "MIT / Apache-2.0", url: "https://github.com/RustCrypto" },
+  { name: "windows-rs & windows-sys", role: "Windows Win32、DPAPI、WinHTTP、Shell 与回收站 COM 绑定", license: "MIT / Apache-2.0", url: "https://github.com/microsoft/windows-rs" },
+  { name: "rust-url & percent-encoding", role: "WHATWG URL 解析、同源校验与编码处理", license: "MIT / Apache-2.0", url: "https://github.com/servo/rust-url" },
+  { name: "uuid / base64 / hex", role: "任务唯一标识与二进制编解码工具库", license: "MIT / Apache-2.0", url: "https://github.com/uuid-rs/uuid" },
+  { name: "Lucide Icons", role: "界面线性矢量图标集", license: "ISC", url: "https://github.com/lucide-icons/lucide" },
+  { name: "Microsoft Edge WebView2", role: "Windows 系统内置 Web 渲染运行时", license: "BSD-style / MS EULA", url: "https://developer.microsoft.com/microsoft-edge/webview2/" },
+];
+
+const SHORTCUTS = [
+  ["Ctrl + N", "新建下载任务"],
+  ["Ctrl + F / /", "聚焦搜索框过滤任务"],
+  ["Delete", "移除或永久清除已选记录"],
+  ["Esc", "收起侧栏 / 清空搜索 / 关闭详情"],
+  ["F1", "打开关于与开源证书"],
+];
+
+let cachedAbout = null;
+
+async function openAboutDialog() {
+  const fallbackVer = uiState.data?.version || "2.2.1";
+  const info = cachedAbout || await flux.aboutInfo().catch(() => ({
+    version: fallbackVer,
+    author: "Zuck Zhao",
+    license: "MIT",
+    repository: "https://github.com/zuckzhao1210/fluxdown-rs",
+    licenseText: "MIT License\n\nCopyright (c) 2026 Zuck Zhao",
+  }));
+  cachedAbout = info;
+
+  showModal((close) => {
+    const repo = info.repository || "https://github.com/zuckzhao1210/fluxdown-rs";
+    const err = el("div", { role: "alert" });
+    const openUrl = async (url) => {
+      err.textContent = "";
+      try {
+        await flux.openExternal(url);
+      } catch (ex) {
+        err.textContent = String(ex);
+      }
+    };
+
+    const tabs = [
+      { key: "overview", label: "概览与快捷键" },
+      { key: "license", label: "软件许可证" },
+      { key: "credits", label: `开源组件 (${OSS_CREDITS.length})` },
+    ];
+    let activeTab = "overview";
+
+    const copyBtn = el("button", {
+      type: "button",
+      className: "quiet",
+      onClick: async () => {
+        try {
+          await navigator.clipboard.writeText(info.licenseText || "");
+          copyBtn.lastChild.textContent = "已复制";
+          setTimeout(() => { if (copyBtn.isConnected) copyBtn.lastChild.textContent = "复制全文"; }, 1600);
+        } catch {
+          err.textContent = "无法写入剪贴板";
+        }
+      },
+    }, icon("copy"), "复制全文");
+
+    const panels = {
+      overview: el("div", { className: "about-panel", role: "tabpanel" },
+        el("div", { className: "spec-grid" },
+          el("div", {}, el("span", { textContent: "软件架构" }), el("b", { textContent: "Rust + Tauri v2 (Windows x64)" })),
+          el("div", {}, el("span", { textContent: "开源协议" }), el("b", { textContent: `${info.license} License` })),
+          el("div", {}, el("span", { textContent: "下载内核" }), el("b", { textContent: "Range 分片窃取 + HLS AES-128" })),
+          el("div", {}, el("span", { textContent: "凭据存储" }), el("b", { textContent: "Windows DPAPI 本地加密" }))
+        ),
+        el("div", { className: "sub-head", textContent: "键盘快捷键" }),
+        el("div", { className: "kbd-list" },
+          SHORTCUTS.map(([keys, desc]) =>
+            el("div", { className: "kbd-row" },
+              el("kbd", { textContent: keys }),
+              el("span", { textContent: desc })
+            )
+          )
+        )
+      ),
+      license: el("div", { className: "about-panel", role: "tabpanel", hidden: true },
+        el("div", { className: "license-bar" },
+          el("span", { textContent: `本软件基于 ${info.license} 许可证开源发布` }),
+          copyBtn
+        ),
+        el("pre", { className: "license-box", tabindex: "0", textContent: (info.licenseText || "").trim() })
+      ),
+      credits: el("div", { className: "about-panel", role: "tabpanel", hidden: true },
+        el("div", { className: "oss-note", textContent: "FluxDown 的构建离不开以下优秀的开源项目（点击名称可在浏览器访问上游仓库）：" }),
+        el("div", { className: "oss-list" },
+          OSS_CREDITS.map((item) =>
+            el("div", { className: "oss-item" },
+              el("div", { className: "oss-top" },
+                el("button", {
+                  type: "button",
+                  className: "link oss-link",
+                  onClick: () => openUrl(item.url),
+                  title: item.url,
+                }, item.name, icon("open")),
+                el("span", { className: "oss-license", textContent: item.license })
+              ),
+              el("div", { className: "oss-role", textContent: item.role })
+            )
+          )
+        )
+      ),
+    };
+
+    const tabButtons = tabs.map((t, idx) =>
+      el("button", {
+        type: "button",
+        role: "tab",
+        "aria-selected": String(t.key === activeTab),
+        tabindex: t.key === activeTab ? "0" : "-1",
+        onClick: () => selectTab(t.key),
+        onKeydown: (e) => {
+          if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+          e.preventDefault();
+          const nextIdx = (idx + (e.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length;
+          selectTab(tabs[nextIdx].key);
+          tabButtons[nextIdx].focus();
+        },
+        textContent: t.label,
+      })
+    );
+
+    function selectTab(next) {
+      activeTab = next;
+      tabs.forEach((t, i) => {
+        const selected = t.key === next;
+        tabButtons[i].setAttribute("aria-selected", String(selected));
+        tabButtons[i].setAttribute("tabindex", selected ? "0" : "-1");
+        panels[t.key].hidden = !selected;
+      });
+    }
+
+    return el(
+      "form",
+      { onSubmit: (e) => { e.preventDefault(); close(); } },
+      el("header", {},
+        el("h2", { textContent: "关于 FluxDown" }),
+        el("button", { type: "button", className: "icon", onClick: close }, icon("x"))
+      ),
+      el("div", { className: "fields about-fields" },
+        el("div", { className: "about-hero" },
+          el("img", { src: "./icon.png", alt: "FluxDown 图标", width: 38, height: 38 }),
+          el("div", { className: "about-title" },
+            el("div", { className: "about-name" },
+              el("strong", { textContent: "FluxDown" }),
+              el("span", { className: "ver-pill", textContent: `v${info.version}` }),
+              el("span", { className: "lic-pill", textContent: info.license })
+            ),
+            el("div", { className: "about-desc", textContent: "轻量、精悍的 Windows 多线程与流媒体下载工具" }),
+            el("div", { className: "about-copy", textContent: `Copyright © 2026 ${info.author}` })
+          )
+        ),
+        el("div", { className: "about-links" },
+          el("button", { type: "button", className: "quiet", onClick: () => openUrl(repo) }, icon("open"), "GitHub 仓库"),
+          el("button", { type: "button", className: "quiet", onClick: () => openUrl(`${repo}/releases`) }, icon("download"), "版本发布"),
+          el("button", { type: "button", className: "quiet", onClick: () => openUrl(`${repo}/issues`) }, icon("alert"), "问题反馈"),
+          el("button", { type: "button", className: "quiet", onClick: () => openUrl(`${repo}/blob/main/LICENSE`) }, icon("shield"), "开源许可")
+        ),
+        el("div", { className: "about-tabs", role: "tablist", "aria-label": "关于信息分类" }, tabButtons),
+        panels.overview,
+        panels.license,
+        panels.credits
+      ),
+      err,
+      el("footer", {}, el("button", { type: "submit", className: "primary", textContent: "确定" }))
+    );
+  });
+}
+
 function openSettingsDialog(focusSection = "") {
   const s = uiState.data.settings;
   showModal((close) => {
@@ -1415,6 +1604,11 @@ window.addEventListener("keydown", (e) => {
   const hasDialog = Boolean(document.querySelector("dialog[open]"));
   const inField = e.target?.matches?.("input, textarea, select, [contenteditable]");
 
+  if (e.key === "F1") {
+    e.preventDefault();
+    openAboutDialog();
+    return;
+  }
   if (e.key === "Escape" && !hasDialog) {
     if (document.getElementById("root")?.classList.contains("nav-open")) {
       toggleNav(false);
@@ -1458,6 +1652,7 @@ document.addEventListener("visibilitychange", () => {
 });
 
 async function bootstrap() {
+  await flux.onOpenAbout(() => openAboutDialog());
   await flux.onState((snap) => {
     const previous = uiState.data;
     uiState.data = snap;

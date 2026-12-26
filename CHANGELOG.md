@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.1] - 2026-12-26
+
+### Added
+- 新增“关于 FluxDown”窗口（侧栏底部入口、系统托盘右键菜单入口与 `F1` 快捷键），内置软件架构信息、快捷键速查表、MIT 开源许可证全文一键复制，以及第三方开源组件许可证致谢与上游仓库直达链接。
+
 ## [2.2.0] - 2026-12-26
 
 ### Added

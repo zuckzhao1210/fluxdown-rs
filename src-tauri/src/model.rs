@@ -225,6 +225,7 @@ pub struct AddInput {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StateSnapshot {
+    pub version: &'static str,
     pub tasks: Vec<Task>,
     pub deleted: Vec<Task>,
     pub settings: Settings,

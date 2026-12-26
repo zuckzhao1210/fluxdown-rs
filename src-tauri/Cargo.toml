@@ -1,6 +1,6 @@
 [package]
 name = "fluxdown"
-version = "2.2.0"
+version = "2.2.1"
 description = "FluxDown 多线程下载器 (Rust + Tauri v2)"
 authors = ["Zuck Zhao"]
 license = "MIT"

@@ -338,6 +338,30 @@ mod imp {
         }
     }
 
+    pub fn open_url(url: &str) -> Result<(), String> {
+        let parsed = url::Url::parse(url.trim()).map_err(|_| "链接格式无效".to_string())?;
+        if parsed.scheme() != "https" || parsed.host_str().is_none() {
+            return Err("仅允许打开 HTTPS 外部链接".into());
+        }
+        let op = to_wide("open");
+        let target = to_wide(parsed.as_str());
+        let rc = unsafe {
+            ShellExecuteW(
+                0 as HWND,
+                op.as_ptr(),
+                target.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        } as isize;
+        if rc <= 32 {
+            Err("无法调用系统浏览器打开链接".into())
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn set_autostart(enabled: bool, exe: &Path) -> Result<(), String> {
         let key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
         if enabled {
@@ -485,6 +509,13 @@ mod imp {
     pub fn write_zone_identifier(_path: &Path) {}
     pub fn reveal_in_folder(_path: &Path) -> Result<(), String> { Ok(()) }
     pub fn open_path(_path: &Path) -> Result<(), String> { Ok(()) }
+    pub fn open_url(url: &str) -> Result<(), String> {
+        let parsed = url::Url::parse(url.trim()).map_err(|_| "链接格式无效".to_string())?;
+        if parsed.scheme() != "https" || parsed.host_str().is_none() {
+            return Err("仅允许打开 HTTPS 外部链接".into());
+        }
+        Ok(())
+    }
     pub fn set_autostart(_enabled: bool, _exe: &Path) -> Result<(), String> { Ok(()) }
     pub fn run_post_action(_action: PostAction) {}
     pub fn registered_host(_manifest_path: &Path) -> bool { false }
@@ -544,5 +575,12 @@ mod tests {
         assert_eq!(single, vec!["http://127.0.0.1:10808"]);
         let socks = parse_proxy_routes("socks=127.0.0.1:1080", true);
         assert_eq!(socks, vec!["socks5://127.0.0.1:1080"]);
+    }
+
+    #[test]
+    fn open_url_rejects_non_https_schemes() {
+        assert!(open_url("file:///C:/Windows/System32/calc.exe").is_err());
+        assert!(open_url("http://example.com").is_err());
+        assert!(open_url("cmd.exe /c whoami").is_err());
     }
 }

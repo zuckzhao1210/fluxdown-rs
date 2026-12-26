@@ -111,6 +111,7 @@ impl QueueState {
             }
         });
         StateSnapshot {
+            version: env!("CARGO_PKG_VERSION"),
             tasks: self.tasks.clone(),
             deleted: self.deleted.clone(),
             settings: self.settings.clone(),

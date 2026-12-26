@@ -23,7 +23,7 @@ use crate::queue::{
 };
 use crate::storage::Storage;
 use crate::win::{
-    clipboard_sequence, get_clipboard_text, open_path, register_host, registered_host,
+    clipboard_sequence, get_clipboard_text, open_path, open_url, register_host, registered_host,
     reveal_in_folder, run_post_action,
 };
 use std::collections::HashMap;
@@ -327,6 +327,39 @@ fn expand_urls(lines: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AboutInfo {
+    version: &'static str,
+    author: &'static str,
+    license: &'static str,
+    repository: &'static str,
+    license_text: &'static str,
+}
+
+#[tauri::command]
+fn get_about_info() -> AboutInfo {
+    AboutInfo {
+        version: env!("CARGO_PKG_VERSION"),
+        author: env!("CARGO_PKG_AUTHORS"),
+        license: env!("CARGO_PKG_LICENSE"),
+        repository: env!("CARGO_PKG_REPOSITORY"),
+        license_text: include_str!("../../LICENSE"),
+    }
+}
+
+#[tauri::command]
+async fn open_external(url: String) -> Result<(), String> {
+    let parsed = Url::parse(url.trim()).map_err(|_| "链接格式无效".to_string())?;
+    if parsed.scheme() != "https" || parsed.host_str().is_none() {
+        return Err("仅允许打开 HTTPS 外部链接".into());
+    }
+    let clean = parsed.to_string();
+    tokio::task::spawn_blocking(move || open_url(&clean))
+        .await
+        .map_err(|e| format!("打开外部链接失败: {e}"))?
+}
+
 #[tauri::command]
 async fn probe_hls(
     ctx: State<'_, Arc<AppCtx>>,
@@ -433,8 +466,12 @@ pub fn run() {
             let pause_all_i = MenuItem::with_id(app, "pause_all", "全部暂停", true, None::<&str>)?;
             let resume_all_i = MenuItem::with_id(app, "resume_all", "全部继续", true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(app)?;
+            let about_i = MenuItem::with_id(app, "about", "关于 FluxDown", true, None::<&str>)?;
             let quit_i = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-            let tray_menu = Menu::with_items(app, &[&open_i, &pause_all_i, &resume_all_i, &sep, &quit_i])?;
+            let tray_menu = Menu::with_items(
+                app,
+                &[&open_i, &pause_all_i, &resume_all_i, &sep, &about_i, &quit_i],
+            )?;
 
             let icon = app.default_window_icon().cloned();
             let mut tray_builder = TrayIconBuilder::new()
@@ -444,6 +481,10 @@ pub fn run() {
                     let ctx = app.state::<Arc<AppCtx>>().inner().clone();
                     match event.id.as_ref() {
                         "open" => show_main_window(app),
+                        "about" => {
+                            show_main_window(app);
+                            let _ = app.emit_to("main", "open-about", ());
+                        }
                         "pause_all" => {
                             let app_h = app.clone();
                             tauri::async_runtime::spawn(async move {
@@ -735,6 +776,8 @@ pub fn run() {
             read_clipboard,
             expand_urls,
             probe_hls,
+            get_about_info,
+            open_external,
         ])
         .build(tauri::generate_context!())
         .expect("error while building FluxDown")
@@ -756,4 +799,18 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn about_info_embeds_package_metadata_and_mit_license() {
+        let info = get_about_info();
+        assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(info.license, "MIT");
+        assert!(info.license_text.contains("MIT License"));
+        assert!(info.repository.starts_with("https://"));
+    }
 }
