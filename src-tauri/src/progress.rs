@@ -11,6 +11,7 @@ use tauri::{
 use tokio::{sync::Notify, time::Instant};
 
 const PERIOD: Duration = Duration::from_secs(4);
+const IDLE_DESTROY: Duration = Duration::from_secs(15);
 const LABEL: &str = "progress";
 
 #[derive(Default)]
@@ -62,6 +63,7 @@ impl Rotation {
 
 #[derive(Clone, PartialEq, Serialize)]
 struct Frame {
+    phase: Option<crate::model::TransferPhase>,
     id: String,
     name: String,
     done: u64,
@@ -94,6 +96,7 @@ fn frame(queue: &crate::queue::QueueState, rotation: &mut Rotation) -> Option<Fr
             .map(f64::from)
     };
     Some(Frame {
+        phase: task.phase,
         id: task.id.clone(),
         name: task.name.clone(),
         done: task.done,
@@ -109,7 +112,7 @@ fn frame(queue: &crate::queue::QueueState, rotation: &mut Rotation) -> Option<Fr
 fn create(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("progress.html".into()))
         .title("FluxDown · 下载进度")
-        .inner_size(344.0, 98.0)
+        .inner_size(328.0, 80.0)
         .visible(false)
         .focused(false)
         .focusable(false)
@@ -147,8 +150,9 @@ pub fn start(app: AppHandle, ctx: Arc<AppCtx>) {
     // the OS window APIs while holding the download queue lock.
     tauri::async_runtime::spawn(async move {
         let mut rotation = Rotation::default();
-        let mut window = None;
+        let mut window: Option<WebviewWindow> = None;
         let mut previous: Option<Frame> = None;
+        let mut destroy_at: Option<Instant> = None;
         loop {
             if ctx.exiting.load(Ordering::Acquire) {
                 break;
@@ -157,7 +161,11 @@ pub fn start(app: AppHandle, ctx: Arc<AppCtx>) {
                 let queue = ctx.queue.lock().await;
                 frame(&queue, &mut rotation)
             };
+            if next.is_some() {
+                destroy_at = None;
+            }
             if window.is_none() && next.is_some() {
+                ctx.progress.ready.store(false, Ordering::Release);
                 match create(&app) {
                     Ok(w) => {
                         window = Some(w);
@@ -175,6 +183,7 @@ pub fn start(app: AppHandle, ctx: Arc<AppCtx>) {
             if let Some(w) = &window {
                 if ctx.progress.ready.load(Ordering::Acquire) && next != previous {
                     let result = if next.is_none() {
+                        destroy_at = Some(Instant::now() + IDLE_DESTROY);
                         w.hide()
                             .and_then(|_| app.emit_to(LABEL, "progress-frame", &next))
                     } else {
@@ -191,13 +200,32 @@ pub fn start(app: AppHandle, ctx: Arc<AppCtx>) {
                             if previous.is_none() && rotation.deadline.is_some() {
                                 rotation.deadline = Some(Instant::now() + PERIOD);
                             }
-                            previous = next;
+                            previous = next.clone();
                         }
                         Err(err) => eprintln!("更新下载进度浮窗失败: {err}"),
                     }
                 }
             }
-            if let Some(deadline) = rotation.deadline {
+            if next.is_none() {
+                if let Some(at) = destroy_at {
+                    if Instant::now() >= at {
+                        ctx.progress.ready.store(false, Ordering::Release);
+                        if let Some(w) = window.take() {
+                            let _ = w.destroy();
+                        }
+                        previous = None;
+                        destroy_at = None;
+                        crate::win::trim_process_memory();
+                    }
+                }
+            }
+            let next_timer = match (rotation.deadline, destroy_at) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(deadline) = next_timer {
                 tokio::select! {
                     _ = ctx.progress.wake.notified() => {}
                     _ = tokio::time::sleep_until(deadline) => {}

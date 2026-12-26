@@ -1,4 +1,5 @@
 const PATHS = {
+  undo: '<path d="M4 10a8 8 0 1 1 1.8 7M4 4v6h6M12 8v5l3 2"/>',
   minimize: '<path d="M4 12h16"/>',
   maximize: '<rect x="4" y="4" width="16" height="16" rx="2"/>',
   restore: '<rect x="3" y="7" width="14" height="14" rx="2"/><path d="M7 7V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-2"/>',

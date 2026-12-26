@@ -17,6 +17,15 @@ pub enum TaskStatus {
     Error,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TransferPhase {
+    Connecting,
+    Waiting,
+    Checking,
+    Retrying(u32),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PostAction {
@@ -142,6 +151,12 @@ fn default_user_downloads_dir() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Task {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<String>,
+    #[serde(default)]
+    pub keep_name: bool,
     pub id: String,
     pub url: String,
     pub name: String,
@@ -155,6 +170,8 @@ pub struct Task {
     #[serde(default)]
     pub scheduled: u64,
     pub status: TaskStatus,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<TransferPhase>,
     #[serde(default)]
     pub done: u64,
     #[serde(default)]
@@ -209,6 +226,7 @@ pub struct AddInput {
 #[serde(rename_all = "camelCase")]
 pub struct StateSnapshot {
     pub tasks: Vec<Task>,
+    pub deleted: Vec<Task>,
     pub settings: Settings,
     pub offers: Vec<Offer>,
     pub history: Vec<u64>,
@@ -347,6 +365,7 @@ pub fn reserve_paths(tasks: &[Task]) -> HashSet<String> {
         let lower = t.path.to_ascii_lowercase();
         set.insert(format!("{lower}.part"));
         set.insert(format!("{lower}.part.json"));
+        set.insert(format!("{lower}.part.segs"));
         set.insert(lower);
     }
     set
@@ -370,6 +389,7 @@ pub fn unique_file(dir: &Path, name: &str, reserved: &mut HashSet<String>) -> Pa
             base.clone(),
             format!("{base}.part"),
             format!("{base}.part.json"),
+            format!("{base}.part.segs"),
         ];
         let taken = keys
             .iter()
@@ -519,6 +539,9 @@ pub fn create_task(
         .to_string();
 
     let task = Task {
+        deleted_at: None,
+        file_id: None,
+        keep_name: input.name.as_ref().is_some_and(|s| !s.trim().is_empty()),
         id: Uuid::new_v4().to_string(),
         url,
         name: final_name,
@@ -535,6 +558,7 @@ pub fn create_task(
             TaskStatus::Queued
         },
         done: 0,
+        phase: None,
         total: 0,
         speed: 0,
         parts: Vec::new(),

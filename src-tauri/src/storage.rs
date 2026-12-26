@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use uuid::Uuid;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -19,10 +20,22 @@ struct StoredTask {
 struct StoredState {
     settings: Settings,
     tasks: Vec<StoredTask>,
+    // Older versions ignore this field instead of restarting a deleted download.
+    #[serde(default)]
+    deleted: Vec<StoredTask>,
+}
+
+#[derive(Clone)]
+struct CachedSecret {
+    plain_url: String,
+    sealed_url: String,
+    plain_headers: Option<String>,
+    sealed_headers: Option<String>,
 }
 
 pub struct Storage {
     file: PathBuf,
+    cache: Mutex<HashMap<String, CachedSecret>>,
 }
 
 impl Storage {
@@ -30,7 +43,14 @@ impl Storage {
         if let Some(parent) = file.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        Self { file }
+        Self {
+            file,
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn shrink_idle(&self) {
+        self.cache.lock().unwrap().shrink_to_fit();
     }
 
     pub fn default_path() -> PathBuf {
@@ -50,13 +70,19 @@ impl Storage {
         let mut settings = state.settings;
         settings.post_action = PostAction::None;
 
-        let mut tasks = Vec::with_capacity(state.tasks.len());
+        let mut tasks = Vec::with_capacity(state.tasks.len() + state.deleted.len());
         let mut headers_map = HashMap::new();
+        let mut next_cache = HashMap::new();
 
-        for mut entry in state.tasks {
+        for mut entry in state.tasks.into_iter().chain(state.deleted) {
             let mut t = entry.task;
-            match decrypt_string(&t.url) {
-                Ok(u) => t.url = u,
+            let raw_sealed_url = t.url.clone();
+            let mut url_ok = false;
+            match decrypt_string(&raw_sealed_url) {
+                Ok(u) => {
+                    t.url = u;
+                    url_ok = !raw_sealed_url.is_empty();
+                }
                 Err(_) => {
                     t.url.clear();
                     if t.status != TaskStatus::Done {
@@ -65,15 +91,30 @@ impl Storage {
                     }
                 }
             }
+            let mut plain_headers = None;
+            let mut sealed_headers = None;
             if let Some(sealed) = entry.sealed_headers.take() {
                 if let Ok(json) = decrypt_string(&sealed) {
                     if let Ok(hdrs) = serde_json::from_str::<HashMap<String, String>>(&json) {
                         if !hdrs.is_empty() {
                             t.has_headers = true;
+                            plain_headers = serde_json::to_string(&hdrs).ok();
+                            sealed_headers = Some(sealed);
                             headers_map.insert(t.id.clone(), hdrs);
                         }
                     }
                 }
+            }
+            if url_ok {
+                next_cache.insert(
+                    t.id.clone(),
+                    CachedSecret {
+                        plain_url: t.url.clone(),
+                        sealed_url: raw_sealed_url,
+                        plain_headers,
+                        sealed_headers,
+                    },
+                );
             }
             if t.status == TaskStatus::Running {
                 t.status = TaskStatus::Queued;
@@ -83,36 +124,72 @@ impl Storage {
             tasks.push(t);
         }
 
+        *self.cache.lock().unwrap() = next_cache;
         tasks.sort_by(|a, b| b.created.cmp(&a.created));
         (settings, tasks, headers_map)
     }
 
-    pub fn save(
+    pub fn save<'a>(
         &self,
         settings: &Settings,
-        tasks: &[Task],
+        tasks: impl IntoIterator<Item = &'a Task>,
         headers: &HashMap<String, HashMap<String, String>>,
     ) -> Result<(), String> {
         let mut saved_settings = settings.clone();
         saved_settings.post_action = PostAction::None;
 
-        let mut stored_tasks = Vec::with_capacity(tasks.len());
+        let mut stored_tasks = Vec::new();
+        let mut deleted = Vec::new();
+        let mut next_cache = HashMap::new();
+        let prev_cache = self.cache.lock().unwrap().clone();
+
         for t in tasks {
             let mut copy = t.clone();
             if copy.status == TaskStatus::Running {
                 copy.status = TaskStatus::Queued;
             }
             copy.speed = 0;
+            copy.phase = None;
             copy.history.clear();
-            copy.url = encrypt_string(&copy.url)?;
 
-            let sealed_headers = if let Some(h) = headers.get(&copy.id).filter(|m| !m.is_empty()) {
-                let json = serde_json::to_string(h).map_err(|e| e.to_string())?;
-                Some(encrypt_string(&json)?)
+            let plain_url = copy.url.clone();
+            let cached = prev_cache.get(&copy.id);
+            let sealed_url = match cached {
+                Some(c) if c.plain_url == plain_url && !c.sealed_url.is_empty() => {
+                    c.sealed_url.clone()
+                }
+                _ => encrypt_string(&plain_url)?,
+            };
+            copy.url = sealed_url.clone();
+
+            let plain_headers = if let Some(h) = headers.get(&copy.id).filter(|m| !m.is_empty()) {
+                Some(serde_json::to_string(h).map_err(|e| e.to_string())?)
             } else {
                 None
             };
-            stored_tasks.push(StoredTask {
+            let sealed_headers = match (&plain_headers, cached) {
+                (None, _) => None,
+                (Some(json), Some(c))
+                    if c.plain_headers.as_deref() == Some(json.as_str())
+                        && c.sealed_headers.is_some() =>
+                {
+                    c.sealed_headers.clone()
+                }
+                (Some(json), _) => Some(encrypt_string(json)?),
+            };
+
+            next_cache.insert(
+                copy.id.clone(),
+                CachedSecret {
+                    plain_url,
+                    sealed_url,
+                    plain_headers,
+                    sealed_headers: sealed_headers.clone(),
+                },
+            );
+
+            let list = if copy.deleted_at.is_some() { &mut deleted } else { &mut stored_tasks };
+            list.push(StoredTask {
                 task: copy,
                 sealed_headers,
             });
@@ -121,10 +198,13 @@ impl Storage {
         let payload = serde_json::to_string(&StoredState {
             settings: saved_settings,
             tasks: stored_tasks,
+            deleted,
         })
         .map_err(|e| e.to_string())?;
 
-        atomic_write(&self.file, payload.as_bytes())
+        atomic_write(&self.file, payload.as_bytes())?;
+        *self.cache.lock().unwrap() = next_cache;
+        Ok(())
     }
 }
 
@@ -206,6 +286,21 @@ mod tests {
             loaded_hdrs.get(&task.id).and_then(|m| m.get("Cookie")).map(String::as_str),
             Some("sid=secret")
         );
+
+        // Saving unchanged URL/headers reuses cached DPAPI ciphertext; changing URL invalidates it.
+        let before_doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        let sealed_before = before_doc["tasks"][0]["url"].as_str().unwrap().to_owned();
+        store.save(&settings, &loaded_tasks, &loaded_hdrs).unwrap();
+        let after_doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(after_doc["tasks"][0]["url"].as_str(), Some(sealed_before.as_str()));
+
+        let mut updated = loaded_tasks;
+        updated[0].url = "https://example.com/archive_v2.zip".into();
+        store.save(&settings, &updated, &loaded_hdrs).unwrap();
+        let (_, reloaded, _) = store.load();
+        assert_eq!(reloaded[0].url, "https://example.com/archive_v2.zip");
 
         let _ = fs::remove_dir_all(&dir);
     }

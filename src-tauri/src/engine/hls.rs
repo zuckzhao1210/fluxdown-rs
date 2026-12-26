@@ -4,13 +4,15 @@ use crate::engine::{
     parse_content_range, wait_cancel, EngineErr, EngineEvent, HttpCtx,
 };
 use aes::Aes128;
+use bytes::Bytes;
 use cbc::Decryptor;
 use cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
+use futures_util::{stream::FuturesUnordered, StreamExt};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::Mutex;
 use url::Url;
 
 type Aes128CbcDec = Decryptor<Aes128>;
@@ -398,7 +400,7 @@ async fn fetch_segment(
     http: &HttpCtx,
     seg: &HlsSegment,
     key_cache: &Mutex<HashMap<String, [u8; 16]>>,
-) -> Result<Vec<u8>, EngineErr> {
+) -> Result<Bytes, EngineErr> {
     let raw = http
         .retry(|| async {
             let range_hdr = seg
@@ -442,7 +444,7 @@ async fn fetch_segment(
                 }
             }
             http.pace(bytes.len()).await?;
-            Ok(bytes.to_vec())
+            Ok(bytes)
         })
         .await?;
 
@@ -453,7 +455,7 @@ async fn fetch_segment(
             out[8..].copy_from_slice(&seg.seq.to_be_bytes());
             out
         });
-        decrypt_aes128(&raw, &key_bytes, &iv)
+        decrypt_aes128(&raw, &key_bytes, &iv).map(Bytes::from)
     } else {
         Ok(raw)
     }
@@ -495,96 +497,72 @@ pub async fn download_hls(
         parts: vec![next_index as f32 / total_segs as f32],
     });
 
-    let parallel = http.clients.len().max(1);
-    let _ = parallel;
+    let concurrency = 16.min(total_segs.saturating_sub(next_index).max(1));
     let key_cache = Arc::new(Mutex::new(HashMap::new()));
-    let sem = Arc::new(Semaphore::new(16.min(total_segs.max(1))));
+    let mut active = FuturesUnordered::new();
+    let mut ready: BTreeMap<usize, Bytes> = BTreeMap::new();
+    let mut cursor = next_index;
+    let mut last_emit = Instant::now();
+    let mut fatal: Option<EngineErr> = None;
 
-    struct FlushState {
-        next_idx: usize,
-        offset: u64,
-        ready: BTreeMap<usize, Vec<u8>>,
-        last_emit: Instant,
-    }
-    let flush_state = Arc::new(Mutex::new(FlushState {
-        next_idx: next_index,
-        offset,
-        ready: BTreeMap::new(),
-        last_emit: Instant::now(),
-    }));
-    let out_ptr = Arc::new(OutHlsProxy(out as *const Output));
-    let fatal: Arc<Mutex<Option<EngineErr>>> = Arc::new(Mutex::new(None));
+    loop {
+        while fatal.is_none()
+            && !*http.cancel.borrow()
+            && cursor < total_segs
+            && active.len() < concurrency
+            && ready.len() < concurrency * 2
+        {
+            let idx = cursor;
+            cursor += 1;
+            let seg = &playlist.segments[idx];
+            let kc = &key_cache;
+            active.push(async move { (idx, fetch_segment(http, seg, kc).await) });
+        }
 
-    let mut handles = Vec::new();
-    for idx in next_index..total_segs {
-        if *http.cancel.borrow() || fatal.lock().await.is_some() {
+        if active.is_empty() {
             break;
         }
-        let Ok(permit) = sem.clone().acquire_owned().await else {
-            break;
-        };
-        let seg = playlist.segments[idx].clone();
-        let http = http.clone();
-        let key_cache = key_cache.clone();
-        let flush_state = flush_state.clone();
-        let out_ptr = out_ptr.clone();
-        let fatal = fatal.clone();
-        let key_clone = key.clone();
 
-        handles.push(tokio::spawn(async move {
-            let _permit = permit;
-            match fetch_segment(&http, &seg, &key_cache).await {
+        if let Some((idx, res)) = active.next().await {
+            match res {
                 Ok(data) => {
-                    let mut st = flush_state.lock().await;
-                    st.ready.insert(idx, data);
-                    loop {
-                        let next_idx = st.next_idx;
-                        let Some(buf) = st.ready.remove(&next_idx) else {
-                            break;
-                        };
+                    ready.insert(idx, data);
+                    while let Some(buf) = ready.remove(&next_index) {
                         let len = buf.len() as u64;
-                        if let Err(e) = out_ptr.write_at(st.offset, buf).await {
-                            *fatal.lock().await = Some(e);
-                            return;
+                        if let Err(e) = out.write_at(offset, buf).await {
+                            fatal = Some(e);
+                            break;
                         }
-                        st.offset += len;
-                        st.next_idx += 1;
+                        offset += len;
+                        next_index += 1;
                     }
-                    if st.last_emit.elapsed().as_millis() >= 100 {
-                        st.last_emit = Instant::now();
+                    if fatal.is_none() && last_emit.elapsed().as_millis() >= 100 {
+                        last_emit = Instant::now();
                         let _ = http.event_tx.send(EngineEvent::Progress {
-                            done: st.offset,
+                            done: offset,
                             total: 0,
-                            parts: vec![st.next_idx as f32 / total_segs as f32],
+                            parts: vec![next_index as f32 / total_segs as f32],
                         });
                         let meta = CheckpointMeta {
-                            key: key_clone,
+                            key: key.clone(),
                             total: 0,
                             validator: String::new(),
                             chunks: Vec::new(),
-                            hls_index: st.next_idx,
-                            hls_offset: st.offset,
+                            hls_index: next_index,
+                            hls_offset: offset,
                         };
-                        let _ = out_ptr.save_checkpoint(&meta, false).await;
+                        let _ = out.save_checkpoint(&meta, false).await;
                     }
                 }
                 Err(e) => {
-                    let mut f = fatal.lock().await;
-                    if f.is_none() {
-                        *f = Some(e);
+                    if fatal.is_none() {
+                        fatal = Some(e);
                     }
                 }
             }
-        }));
+        }
     }
 
-    for h in handles {
-        let _ = h.await;
-    }
-
-    let st = flush_state.lock().await;
-    next_index = st.next_idx;
-    offset = st.offset;
     let meta = CheckpointMeta {
         key,
         total: 0,
@@ -595,7 +573,7 @@ pub async fn download_hls(
     };
     out.save_checkpoint(&meta, true).await?;
 
-    if let Some(e) = fatal.lock().await.take() {
+    if let Some(e) = fatal {
         return Err(e);
     }
     check_cancel(&http.cancel)?;
@@ -678,19 +656,6 @@ async fn download_hls_live(
         parts: vec![1.0],
     });
     Ok(())
-}
-
-struct OutHlsProxy(*const Output);
-unsafe impl Send for OutHlsProxy {}
-unsafe impl Sync for OutHlsProxy {}
-
-impl OutHlsProxy {
-    async fn write_at(&self, offset: u64, data: Vec<u8>) -> Result<(), EngineErr> {
-        unsafe { &*self.0 }.write_at(offset, data).await
-    }
-    async fn save_checkpoint(&self, meta: &CheckpointMeta, force: bool) -> Result<(), EngineErr> {
-        unsafe { &*self.0 }.save_checkpoint(meta, force).await
-    }
 }
 
 #[cfg(test)]

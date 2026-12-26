@@ -1,8 +1,10 @@
 pub mod bridge;
 pub mod engine;
+mod history;
 pub mod model;
 mod progress;
 pub mod queue;
+mod recycle;
 #[cfg(windows)]
 mod share;
 pub mod storage;
@@ -21,11 +23,13 @@ use crate::queue::{
 };
 use crate::storage::Storage;
 use crate::win::{
-    get_clipboard_text, open_path, register_host, registered_host, reveal_in_folder, run_post_action,
+    clipboard_sequence, get_clipboard_text, open_path, register_host, registered_host,
+    reveal_in_folder, run_post_action,
 };
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
@@ -40,21 +44,35 @@ struct AppCtx {
     manifest_path: std::path::PathBuf,
     host_exe: std::path::PathBuf,
     last_clipboard: Mutex<String>,
+    last_clip_seq: AtomicU32,
+    main_visible: AtomicBool,
     progress: progress::Overlay,
     exiting: AtomicBool,
 }
 
 fn show_main_window(app: &AppHandle) {
+    let ctx = app.state::<Arc<AppCtx>>().inner().clone();
+    let was_hidden = !ctx.main_visible.swap(true, Ordering::AcqRel);
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
     }
+    if was_hidden {
+        let app_h = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let snap = ctx.queue.lock().await.snapshot();
+            let _ = app_h.emit_to("main", "state", &snap);
+        });
+    }
 }
 
 fn push_snapshot(app: &AppHandle, snap: &StateSnapshot) {
-    let _ = app.emit_to("main", "state", snap);
-    app.state::<Arc<AppCtx>>().progress.changed();
+    let ctx = app.state::<Arc<AppCtx>>();
+    if ctx.main_visible.load(Ordering::Acquire) {
+        let _ = app.emit_to("main", "state", snap);
+    }
+    ctx.progress.changed();
 }
 
 fn send_notify(app: &AppHandle, enabled: bool, title: &str, body: &str) {
@@ -104,12 +122,46 @@ async fn dismiss_offer(
 }
 
 #[tauri::command]
+async fn purge_deleted(
+    app: AppHandle,
+    ctx: State<'_, Arc<AppCtx>>,
+    ids: std::collections::HashSet<String>,
+) -> Result<(), String> {
+    let snap = {
+        let mut g = ctx.queue.lock().await;
+        g.purge_deleted(&ids)?;
+        g.dirty = false;
+        g.snapshot()
+    };
+    push_snapshot(&app, &snap);
+    Ok(())
+}
+
+#[tauri::command]
+async fn inspect_files(ctx: State<'_, Arc<AppCtx>>) -> Result<HashMap<String, &'static str>, String> {
+    let files = {
+        let g = ctx.queue.lock().await;
+        g.tasks.iter().chain(&g.deleted)
+            .filter(|t| t.status == model::TaskStatus::Done)
+            .map(|t| (t.id.clone(), t.path.clone(), t.file_id.clone()))
+            .collect()
+    };
+    tokio::task::spawn_blocking(move || history::inspect(files)).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn task_action(
     app: AppHandle,
     ctx: State<'_, Arc<AppCtx>>,
     id: String,
     kind: String,
 ) -> Result<(), String> {
+    if matches!(kind.as_str(), "restore" | "remove_with_file") {
+        let result = history::file_action(ctx.queue.clone(), &id, &kind).await;
+        let snap = ctx.queue.lock().await.snapshot();
+        push_snapshot(&app, &snap);
+        return result;
+    }
     if matches!(kind.as_str(), "open" | "folder" | "share") {
         // Shell handlers can wait on Explorer or an external application.
         let path = {
@@ -118,7 +170,11 @@ async fn task_action(
             if kind != "folder" && task.status != crate::model::TaskStatus::Done {
                 return if kind == "open" { Ok(()) } else { Err("文件尚未下载完成".into()) };
             }
-            std::path::PathBuf::from(&task.path)
+            let path = std::path::PathBuf::from(&task.path);
+            if kind != "folder" && task.file_id.is_some() && recycle::stamp(&path) != task.file_id {
+                return Err("原文件已移动、被替换或清理，请在已完成中检查文件".into());
+            }
+            path
         };
         if kind == "share" {
             #[cfg(windows)]
@@ -310,6 +366,20 @@ pub fn run_cli() -> Option<i32> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(2);
+    let _runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(32)
+        .thread_keep_alive(Duration::from_secs(15))
+        .enable_all()
+        .build()
+        .ok();
+    if let Some(ref rt) = _runtime {
+        tauri::async_runtime::set(rt.handle().clone());
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -336,12 +406,15 @@ pub fn run() {
             // engine and event-forwarding tasks need the Tauri Tokio runtime.
             tauri::async_runtime::block_on(async { queue_state.pump() });
 
+            let init_seq = clipboard_sequence();
             let ctx = Arc::new(AppCtx {
                 queue: Arc::new(Mutex::new(queue_state)),
                 ext_dir,
                 manifest_path,
                 host_exe,
                 last_clipboard: Mutex::new(init_clip),
+                last_clip_seq: AtomicU32::new(init_seq),
+                main_visible: AtomicBool::new(false),
                 progress: progress::Overlay::default(),
                 exiting: AtomicBool::new(false),
             });
@@ -457,24 +530,82 @@ pub fn run() {
                 }
             });
 
-            // Engine events listener
+            // Engine events listener with batch draining and 80ms progress throttling
             let ctx_ev = ctx.clone();
             let app_ev = handle.clone();
             tauri::async_runtime::spawn(async move {
-                while let Some((id, ev)) = engine_rx.recv().await {
-                    let (notify_opt, notify_enabled, snap_opt) = {
+                const COALESCE: Duration = Duration::from_millis(80);
+                let mut last_push = Instant::now() - COALESCE;
+                let mut pending_push = false;
+
+                loop {
+                    let first = if pending_push {
+                        let deadline = tokio::time::Instant::from_std(last_push + COALESCE);
+                        tokio::select! {
+                            ev = engine_rx.recv() => match ev {
+                                Some(item) => Some(item),
+                                None => break,
+                            },
+                            _ = tokio::time::sleep_until(deadline) => None,
+                        }
+                    } else {
+                        match engine_rx.recv().await {
+                            Some(item) => Some(item),
+                            None => break,
+                        }
+                    };
+
+                    let mut batch = Vec::with_capacity(16);
+                    if let Some(item) = first {
+                        batch.push(item);
+                        while batch.len() < 128 {
+                            match engine_rx.try_recv() {
+                                Ok(next) => batch.push(next),
+                                Err(_) => break,
+                            }
+                        }
+                    }
+
+                    let mut notifications = Vec::new();
+                    let mut urgent = batch.is_empty(); // timer flush
+                    let (notify_enabled, snap_opt) = {
                         let mut g = ctx_ev.queue.lock().await;
-                        let n = g.handle_engine_event(&id, ev);
+                        for (id, ev) in batch {
+                            if !matches!(
+                                ev,
+                                EngineEvent::Progress { .. } | EngineEvent::StreamProgress { .. }
+                            ) {
+                                urgent = true;
+                            }
+                            if let Some(n) = g.handle_engine_event(&id, ev) {
+                                notifications.push(n);
+                            }
+                        }
                         let enabled = g.settings.notify;
-                        let snap = if g.dirty {
+                        let should_push = (g.dirty || pending_push)
+                            && (urgent || last_push.elapsed() >= COALESCE);
+                        let snap = if should_push {
                             g.dirty = false;
-                            Some(g.snapshot())
+                            pending_push = false;
+                            last_push = Instant::now();
+                            if ctx_ev.main_visible.load(Ordering::Acquire) {
+                                Some(g.snapshot())
+                            } else {
+                                app_ev.state::<Arc<AppCtx>>().progress.changed();
+                                None
+                            }
                         } else {
+                            if g.dirty {
+                                g.dirty = false;
+                                pending_push = true;
+                                app_ev.state::<Arc<AppCtx>>().progress.changed();
+                            }
                             None
                         };
-                        (n, enabled, snap)
+                        (enabled, snap)
                     };
-                    if let Some((title, body)) = notify_opt {
+
+                    for (title, body) in notifications {
                         send_notify(&app_ev, notify_enabled, &title, &body);
                     }
                     if let Some(snap) = snap_opt {
@@ -483,39 +614,43 @@ pub fn run() {
                 }
             });
 
-            // 1s tick + clipboard monitor + post-action timer
+            // 1s tick + zero-alloc clipboard sequence check + post-action timer
             let ctx_tick = ctx.clone();
             let app_tick = handle.clone();
             tauri::async_runtime::spawn(async move {
-                let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+                let mut interval = tokio::time::interval(Duration::from_secs(1));
                 loop {
                     interval.tick().await;
                     if ctx_tick.exiting.load(Ordering::Acquire) {
                         break;
                     }
-                    // Clipboard check
-                    let (clip_on, clip_exts) = {
-                        let g = ctx_tick.queue.lock().await;
-                        (g.settings.clipboard, g.settings.clipboard_exts.clone())
-                    };
-                    if clip_on {
-                        if let Some(raw) = get_clipboard_text() {
-                            let trimmed = raw.trim().to_string();
-                            let mut prev = ctx_tick.last_clipboard.lock().await;
-                            if trimmed != *prev && !trimmed.is_empty() {
-                                *prev = trimmed.clone();
-                                if !trimmed.contains(char::is_whitespace)
-                                    && matches_clipboard_filter(&trimmed, &clip_exts)
-                                {
-                                    if let Ok(valid) = validate_http_url(&trimmed) {
-                                        let name = sanitize_filename(&valid, None);
-                                        let added = ctx_tick
-                                            .queue
-                                            .lock()
-                                            .await
-                                            .add_clipboard_offer(valid, name);
-                                        if added {
-                                            show_main_window(&app_tick);
+                    // Fast clipboard sequence check avoids OpenClipboard + String alloc when unchanged
+                    let cur_seq = clipboard_sequence();
+                    let prev_seq = ctx_tick.last_clip_seq.swap(cur_seq, Ordering::Relaxed);
+                    if cur_seq != prev_seq {
+                        let (clip_on, clip_exts) = {
+                            let g = ctx_tick.queue.lock().await;
+                            (g.settings.clipboard, g.settings.clipboard_exts.clone())
+                        };
+                        if clip_on {
+                            if let Some(raw) = get_clipboard_text() {
+                                let trimmed = raw.trim().to_string();
+                                let mut prev = ctx_tick.last_clipboard.lock().await;
+                                if trimmed != *prev && !trimmed.is_empty() {
+                                    *prev = trimmed.clone();
+                                    if !trimmed.contains(char::is_whitespace)
+                                        && matches_clipboard_filter(&trimmed, &clip_exts)
+                                    {
+                                        if let Ok(valid) = validate_http_url(&trimmed) {
+                                            let name = sanitize_filename(&valid, None);
+                                            let added = ctx_tick
+                                                .queue
+                                                .lock()
+                                                .await
+                                                .add_clipboard_offer(valid, name);
+                                            if added {
+                                                show_main_window(&app_tick);
+                                            }
                                         }
                                     }
                                 }
@@ -528,7 +663,12 @@ pub fn run() {
                         let action = g.tick();
                         let snap = if g.dirty {
                             g.dirty = false;
-                            Some(g.snapshot())
+                            if ctx_tick.main_visible.load(Ordering::Acquire) {
+                                Some(g.snapshot())
+                            } else {
+                                app_tick.state::<Arc<AppCtx>>().progress.changed();
+                                None
+                            }
                         } else {
                             None
                         };
@@ -557,6 +697,7 @@ pub fn run() {
                 let ctx = window.app_handle().state::<Arc<AppCtx>>().inner().clone();
                 if !ctx.exiting.load(Ordering::Acquire) {
                     api.prevent_close();
+                    ctx.main_visible.store(false, Ordering::Release);
                     let _ = window.hide();
                     let app_h = window.app_handle().clone();
                     tauri::async_runtime::spawn(async move {
@@ -565,6 +706,9 @@ pub fn run() {
                             let ids: Vec<String> = g.pending.keys().cloned().collect();
                             for id in ids {
                                 g.dismiss_offer(&id, "fallback");
+                            }
+                            if g.active.is_empty() {
+                                g.compact_idle();
                             }
                             g.dirty = false;
                             g.snapshot()
@@ -579,6 +723,8 @@ pub fn run() {
             add_tasks,
             dismiss_offer,
             task_action,
+            inspect_files,
+            purge_deleted,
             rename_task,
             update_task_url,
             tune_task,

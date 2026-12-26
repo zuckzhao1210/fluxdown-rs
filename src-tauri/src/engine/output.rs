@@ -79,6 +79,18 @@ impl Output {
         Ok(())
     }
 
+    pub fn check_space(&self, expected_total: u64) -> Result<(), EngineErr> {
+        if let Some(parent) = self.final_path.parent() {
+            if let Some(avail) = free_disk_space(parent) {
+                let needed = expected_total.saturating_add(16 * 1024 * 1024);
+                if avail < needed {
+                    return Err(EngineErr::Fatal("磁盘剩余空间不足".into()));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn set_len(&self, size: u64) -> Result<(), EngineErr> {
         let file = self
             .file
@@ -104,6 +116,50 @@ impl Output {
             .and_then(|f| f.metadata().ok())
             .map(|m| m.len())
             .unwrap_or(0)
+    }
+
+    // A server ignoring Range replays the prefix. Compare it before reusing any bytes.
+    pub async fn matches_at(&self, offset: u64, data: bytes::Bytes) -> Result<bool, EngineErr> {
+        let file = self
+            .file
+            .clone()
+            .ok_or_else(|| EngineErr::Fatal("临时文件未打开".into()))?;
+        tokio::task::spawn_blocking(move || {
+            let mut buf = vec![0; data.len()];
+            let mut read = 0;
+            while read < buf.len() {
+                let pos = offset + read as u64;
+                #[cfg(windows)]
+                let result = file.seek_read(&mut buf[read..], pos);
+                #[cfg(not(windows))]
+                let result = std::os::unix::fs::FileExt::read_at(&*file, &mut buf[read..], pos);
+                let n = result.map_err(|e| EngineErr::Fatal(format!("读取临时文件失败: {e}")))?;
+                if n == 0 {
+                    return Ok(false);
+                }
+                read += n;
+            }
+            Ok(buf == data.as_ref())
+        })
+        .await
+        .map_err(|e| EngineErr::Fatal(format!("核对临时文件失败: {e}")))?
+    }
+
+    pub fn spawn_write_at(
+        &self,
+        offset: u64,
+        data: bytes::Bytes,
+    ) -> Result<tokio::task::JoinHandle<Result<u64, EngineErr>>, EngineErr> {
+        let file = self
+            .file
+            .as_ref()
+            .ok_or_else(|| EngineErr::Fatal("临时文件未打开".into()))?
+            .clone();
+        let end = offset + data.len() as u64;
+        Ok(tokio::task::spawn_blocking(move || {
+            write_all_at(&file, offset, &data)?;
+            Ok(end)
+        }))
     }
 
     pub async fn write_at(&self, offset: u64, data: impl AsRef<[u8]> + Send + 'static) -> Result<(), EngineErr> {
@@ -184,14 +240,32 @@ impl Output {
 
         check_cancel(cancel)?;
         if fs::hard_link(&self.temp_path, &self.final_path).is_err() {
-            if fs::rename(&self.temp_path, &self.final_path).is_err() {
-                fs::copy(&self.temp_path, &self.final_path)
-                    .map_err(|e| EngineErr::Fatal(format!("保存最终文件失败: {e}")))?;
-            }
+            // The target can reappear while its replacement is downloading.
+            publish_exclusive(&self.temp_path, &self.final_path)
+                .map_err(|e| EngineErr::Fatal(format!("保存最终文件失败，未覆盖已有文件: {e}")))?;
         }
         cleanup(&self.final_path);
         Ok((size, md5_opt, sha_opt))
     }
+}
+
+#[cfg(windows)]
+fn publish_exclusive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+    let wide = |path: &Path| path.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+    if unsafe { MoveFileW(wide(src).as_ptr(), wide(dst).as_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn publish_exclusive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut source = File::open(src)?;
+    let mut target = File::create_new(dst)?;
+    std::io::copy(&mut source, &mut target)?;
+    Ok(())
 }
 
 pub fn cleanup(final_path: &Path) {

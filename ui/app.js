@@ -1,11 +1,13 @@
 import { icon } from "./icons.js";
-import { fmtBytes } from "./format.js";
+import { fmtBytes, phaseLabel } from "./format.js";
 
 const core = window.__TAURI__?.core;
 const eventApi = window.__TAURI__?.event;
 
 const flux = {
   getState: () => core.invoke("get_state"),
+  inspectFiles: () => core.invoke("inspect_files"),
+  purge: (ids) => core.invoke("purge_deleted", { ids }),
   add: (inputs) => core.invoke("add_tasks", { inputs }),
   dismiss: (offerId, kind) => core.invoke("dismiss_offer", { offerId, kind }),
   action: (id, kind) => core.invoke("task_action", { id, kind }),
@@ -57,6 +59,7 @@ const VIEWS = [
   { key: "queued", label: "等待中", ic: "clock" },
   { key: "done", label: "已完成", ic: "check" },
   { key: "error", label: "失败", ic: "alert" },
+  { key: "deleted", label: "已删除", ic: "trash" },
 ];
 
 const SORTS = {
@@ -75,6 +78,15 @@ const uiState = {
   selected: new Set(),
   inspectId: "",
   bannerError: "",
+  files: {},
+  busy: new Set(),
+};
+
+const rowCache = new Map();
+let deferredRender = false;
+
+const setText = (node, text) => {
+  if (node && node.textContent !== text) node.textContent = text;
 };
 
 const el = (tag, props = {}, ...children) => {
@@ -98,7 +110,7 @@ const el = (tag, props = {}, ...children) => {
 };
 
 const fmtEta = (t) => {
-  if (t.status !== "running" || !t.speed || !t.total || t.done >= t.total) return "—";
+  if (t.status !== "running" || t.phase || !t.speed || !t.total || t.done >= t.total) return "—";
   const sec = Math.ceil((t.total - t.done) / t.speed);
   const h = Math.floor(sec / 3600);
   const m = Math.floor((sec % 3600) / 60);
@@ -120,20 +132,25 @@ const sparklineSvg = (values, cls = "chart") => {
   const svg = document.createElementNS(ns, "svg");
   svg.setAttribute("viewBox", "0 0 120 32");
   svg.setAttribute("preserveAspectRatio", "none");
+  svg.setAttribute("aria-hidden", "true");
   svg.classList.add(cls);
   const arr = values && values.length ? values : [0, 0];
   const max = Math.max(1, ...arr);
   const pts = arr.map((v, i) => {
     const x = arr.length === 1 ? 120 : (i / (arr.length - 1)) * 120;
-    const y = 30 - (v / max) * 26;
+    const y = 29 - (v / max) * 25;
     return `${x.toFixed(1)},${y.toFixed(1)}`;
   });
+  const area = document.createElementNS(ns, "polygon");
+  area.setAttribute("fill", "currentColor");
+  area.setAttribute("fill-opacity", "0.11");
+  area.setAttribute("points", `0,31 ${pts.join(" ")} 120,31`);
   const poly = document.createElementNS(ns, "polyline");
   poly.setAttribute("fill", "none");
   poly.setAttribute("stroke", "currentColor");
-  poly.setAttribute("stroke-width", "1.8");
+  poly.setAttribute("stroke-width", "1.6");
   poly.setAttribute("points", pts.join(" "));
-  svg.append(poly);
+  svg.append(area, poly);
   return svg;
 };
 
@@ -150,23 +167,27 @@ const runSafe = async (promise) => {
 function filteredTasks() {
   if (!uiState.data) return [];
   const q = uiState.query.trim().toLowerCase();
-  const list = uiState.data.tasks.filter((t) => {
+  const deleted = uiState.view === "deleted";
+  const list = (deleted ? uiState.data.deleted || [] : uiState.data.tasks).filter((t) => {
     if (uiState.view === "queued" && !(t.status === "queued" || t.status === "scheduled")) return false;
     else if (["running", "paused", "done", "error"].includes(uiState.view) && t.status !== uiState.view) return false;
     else if (!VIEWS.some((v) => v.key === uiState.view) && t.category !== uiState.view) return false;
-    if (q && !t.name.toLowerCase().includes(q) && !t.url.toLowerCase().includes(q)) return false;
+    if (q && ![t.name, t.url, t.path].some(v => v?.toLowerCase().includes(q))) return false;
     return true;
   });
-  list.sort(SORTS[uiState.sort] || SORTS["添加时间"]);
+  list.sort(deleted && uiState.sort === "添加时间" ? (a, b) => b.deletedAt - a.deletedAt : SORTS[uiState.sort]);
   return list;
 }
 
-function viewCount(key) {
-  const tasks = uiState.data?.tasks || [];
-  if (key === "all") return tasks.length;
-  if (key === "queued") return tasks.filter((t) => t.status === "queued" || t.status === "scheduled").length;
-  if (["running", "paused", "done", "error"].includes(key)) return tasks.filter((t) => t.status === key).length;
-  return tasks.filter((t) => t.category === key).length;
+function computeCounts() {
+  const counts = { all: 0, queued: 0, running: 0, paused: 0, done: 0, error: 0, deleted: uiState.data?.deleted?.length || 0 };
+  for (const t of uiState.data?.tasks || []) {
+    counts.all++;
+    if (t.status === "queued" || t.status === "scheduled") counts.queued++;
+    else if (counts[t.status] != null) counts[t.status]++;
+    counts[t.category] = (counts[t.category] || 0) + 1;
+  }
+  return counts;
 }
 
 function applyTheme(theme) {
@@ -177,6 +198,7 @@ function applyTheme(theme) {
 
 function renderSidebar() {
   const data = uiState.data;
+  const counts = computeCounts();
   const categories = [...(data.settings.categories || []).map((c) => c.name), "其他"];
   const nav = el("nav", { "aria-label": "下载视图" });
   for (const v of VIEWS) {
@@ -189,11 +211,11 @@ function renderSidebar() {
         },
         icon(v.ic),
         v.label,
-        el("span", { className: "count", textContent: String(viewCount(v.key) || "") })
+        el("span", { className: "count", textContent: String(counts[v.key] || "") })
       )
     );
   }
-  nav.append(el("div", { className: "group-title", textContent: "文件分类" }));
+  nav.append(el("div", { className: "group-title", textContent: "分类" }));
   for (const cat of categories) {
     const meta = CAT_META[cat] || CAT_META["其他"];
     nav.append(
@@ -205,7 +227,7 @@ function renderSidebar() {
         },
         icon(meta.ic),
         cat,
-        el("span", { className: "count", textContent: String(viewCount(cat) || "") })
+        el("span", { className: "count", textContent: String(counts[cat] || "") })
       )
     );
   }
@@ -214,8 +236,9 @@ function renderSidebar() {
     "aside",
     { id: "navigation" },
     el("div", { className: "brand", "data-tauri-drag-region": "deep" },
-      el("img", { src: "./icon.png", alt: "", width: 32, height: 32, draggable: "false" }), "FluxDown"),
-    el("button", { className: "primary add", onClick: () => openAddDialog("") }, icon("plus"), "新建任务"),
+      el("img", { src: "./icon.png", alt: "", width: 20, height: 20, draggable: "false" }), "FluxDown"),
+    el("button", { className: "primary add", title: "新建下载任务 (Ctrl+N)", onClick: () => openAddDialog("") },
+      icon("plus"), "新建任务", el("kbd", { textContent: "Ctrl+N" })),
     nav,
     el(
       "div",
@@ -227,7 +250,7 @@ function renderSidebar() {
         "浏览器扩展",
         el("small", {
           className: data.integration ? "registered" : "grey",
-          textContent: data.integration ? "已注册" : "未注册",
+          textContent: data.integration ? "已连接" : "未注册",
         })
       ),
       el("button", { onClick: () => openSettingsDialog() }, icon("settings"), "设置")
@@ -236,10 +259,12 @@ function renderSidebar() {
 }
 
 function selectView(view) {
+  uiState.selected.clear();
   uiState.view = view;
   uiState.inspectId = "";
   toggleNav(false);
   render();
+  if (view === "deleted" || view === "done") refreshFiles();
 }
 
 function toggleNav(open) {
@@ -278,7 +303,8 @@ function renderWindowControls() {
 function renderToolbar() {
   const searchInput = el("input", {
     type: "search",
-    placeholder: "搜索文件名或链接",
+    id: "task-search",
+    placeholder: "搜索任务 (Ctrl+F)",
     "aria-label": "搜索文件名或链接",
     value: uiState.query,
     onInput: (e) => {
@@ -309,9 +335,12 @@ function renderToolbar() {
       id: "nav-toggle", className: "icon", "aria-label": "导航", "aria-expanded": "false",
       "aria-controls": "navigation", onClick: () => toggleNav(!document.getElementById("root").classList.contains("nav-open")),
     }, icon("menu")),
-    el("h1", { "data-tauri-drag-region": true }),
+    el("div", { className: "title-wrap", "data-tauri-drag-region": true },
+      el("h1", { "data-tauri-drag-region": true }),
+      el("span", { className: "title-count", "data-tauri-drag-region": true })),
     el("label", { className: "search" }, icon("search"), searchInput),
     el("label", { className: "sort" }, icon("sort"), sortSelect),
+    el("button", { className: "icon", id: "check-files", title: "检查本地文件与回收站", onClick: refreshFiles }, icon("refresh")),
     el("div", { className: "bulk" },
       el("button", { className: "primary compact-add", "aria-label": "新建任务", onClick: () => openAddDialog("") }, icon("plus")),
       el("button", { className: "quiet", id: "start-all", title: "全部开始",
@@ -345,17 +374,35 @@ async function showTaskMenu(task) {
   await taskMenus.get(done).popup();
 }
 
-function updateProgress(row, task) {
+function unknownSize(task) {
+  return !task.total && task.status !== "done" && !task.parts?.some(p => p > 0);
+}
+
+function updateProgress(refs, task) {
+  if (!refs) return;
   const pct = Math.round(ratioOf(task) * 100);
+  const unknown = unknownSize(task);
+  const phase = phaseLabel(task.phase);
   const bytes = fmtBytes(task.done);
-  const size = task.total && task.status !== "done" ? `${bytes} / ${fmtBytes(task.total)}` : bytes;
-  row.querySelector(".file-size").textContent = task.error || size;
-  row.querySelector(".status-text").textContent = task.status === "running"
-    ? `${pct}%` : STATUS_LABELS[task.status] || task.status;
-  row.querySelector(".part-count").textContent = task.parts?.length > 1 ? `${task.parts.length} 片` : "";
-  row.querySelector(".track span").style.transform = `scaleX(${pct / 100})`;
-  row.querySelector(".rate").textContent = task.speed ? `${fmtBytes(task.speed)}/s` : "—";
-  row.querySelector(".eta").textContent = fmtEta(task);
+  const size = task.total && task.status !== "done" ? `${bytes} / ${fmtBytes(task.total)}`
+    : unknown && task.status === "running" ? `已下载 ${bytes}` : bytes;
+  setText(refs.sizeEl, task.error || size);
+  setText(refs.statusEl, task.status === "running"
+    ? phase || (unknown ? "下载中" : `${pct}%`) : fileIssue(task) || STATUS_LABELS[task.status] || task.status);
+  setText(refs.partEl, phase && !unknown && task.status === "running"
+    ? `${pct}%` : task.parts?.length > 1 ? `${task.parts.length}片` : "");
+  const indet = unknown && task.status === "running";
+  if (refs.indet !== indet) {
+    refs.indet = indet;
+    refs.trackEl.classList.toggle("indeterminate", indet);
+  }
+  const tx = indet ? "" : `scaleX(${pct / 100})`;
+  if (refs.tx !== tx) {
+    refs.tx = tx;
+    refs.barEl.style.transform = tx;
+  }
+  setText(refs.rateEl, task.speed ? `${fmtBytes(task.speed)}/s` : "—");
+  setText(refs.etaEl, fmtEta(task));
 }
 
 function renderTaskRow(task) {
@@ -365,8 +412,12 @@ function renderTaskRow(task) {
   const isSelected = uiState.selected.has(task.id);
   const isInspect = uiState.inspectId === task.id;
 
+  const inBin = uiState.files[task.id] === "recycled";
   const pauseOrResume =
-    task.status === "done"
+    fileIssue(task) ? el("button", {
+      className: "icon", title: inBin ? "从回收站还原" : "重新下载", disabled: uiState.busy.has(task.id),
+      onClick: (e) => { e.stopPropagation(); applyHistory([task], inBin ? "restore" : "redownload"); },
+    }, icon(inBin ? "undo" : "refresh")) : task.status === "done"
       ? el("button", {
           className: "icon",
           title: "打开文件",
@@ -384,7 +435,15 @@ function renderTaskRow(task) {
             onClick: (e) => { e.stopPropagation(); runSafe(flux.action(task.id, "resume")); },
           }, icon("play"));
 
-  return el(
+  const sizeEl = el("span", { className: task.error ? "file-size red" : "file-size" });
+  const statusEl = el("span", { className: "status-text" });
+  const partEl = el("span", { className: "part-count" });
+  const barEl = el("span");
+  const trackEl = el("div", { className: "track" }, barEl);
+  const rateEl = el("span", { className: "rate" });
+  const etaEl = el("span", { className: "eta" });
+
+  const row = el(
     "div",
     {
       "data-id": task.id,
@@ -424,7 +483,7 @@ function renderTaskRow(task) {
           task.priority > 0 && el("span", { className: "badge", textContent: "置顶" }),
           task.hasHeaders && el("span", { className: "badge", textContent: "鉴权" })
         ),
-        el("span", { className: task.error ? "file-size red" : "file-size" })
+        sizeEl
       )
     ),
     el(
@@ -434,11 +493,11 @@ function renderTaskRow(task) {
         task.status === "done" && icon("check"),
         task.status === "error" && icon("alert"),
         task.status === "scheduled" && icon("clock"),
-        el("span", { className: "status-text" }), el("span", { className: "part-count" })),
-      el("div", { className: "track" }, el("span"))
+        statusEl, partEl),
+      trackEl
     ),
-    el("span", { className: "rate" }),
-    el("span", { className: "eta" }),
+    rateEl,
+    etaEl,
     el(
       "div",
       { className: "actions" },
@@ -455,18 +514,23 @@ function renderTaskRow(task) {
       }, icon("trash"))
     )
   );
+  rowCache.set(task.id, { row, sizeEl, statusEl, partEl, trackEl, barEl, rateEl, etaEl, indet: null, tx: null });
+  return row;
 }
 
 function renderStatistics(task) {
   const pct = Math.round(ratioOf(task) * 100);
-  const segs = (task.parts?.length ? task.parts : [ratioOf(task)]).map((p) =>
+  const unknown = unknownSize(task);
+  const size = fmtBytes(task.done) + (task.total ? " / " + fmtBytes(task.total) : "");
+  const progress = unknown ? `已下载 ${size}` : `${pct}% (${size})`;
+  const segs = unknown ? [] : (task.parts?.length ? task.parts : [ratioOf(task)]).map((p) =>
     el("div", { className: "track" }, el("span", { style: `width:${Math.round(p * 100)}%` }))
   );
 
   return el(
     "div", { className: "statistics" },
-    el("div", {}, el("span", { textContent: "进度" }), el("b", { textContent: `${pct}% (${fmtBytes(task.done)} / ${fmtBytes(task.total)})` })),
-    el("div", {}, el("span", { textContent: "当前速度" }), el("b", { textContent: `${fmtBytes(task.speed)}/s` })),
+    el("div", {}, el("span", { textContent: phaseLabel(task.phase) || "进度" }), el("b", { textContent: progress })),
+    el("div", {}, el("span", { textContent: "当前速度" }), el("b", { textContent: task.speed ? `${fmtBytes(task.speed)}/s` : "—" })),
     sparklineSvg(task.history),
     el("div", { className: "segments" }, segs)
   );
@@ -523,6 +587,9 @@ function renderInspector(task) {
 
 function renderStatusBar(count, selected) {
   const data = uiState.data;
+  const activeCount = (data.tasks || []).reduce((n, t) => n + (t.status === "running" ? 1 : 0), 0);
+  const summary = selected > 0 ? `已选 ${selected} 项`
+    : activeCount > 0 ? `下载中 ${activeCount} · 共 ${count} 项` : `共 ${count} 项`;
   const postSel = el(
     "select",
     {
@@ -538,7 +605,7 @@ function renderStatusBar(count, selected) {
   return el(
     "footer",
     { className: "status" },
-    el("span", { textContent: selected > 0 ? `已选 ${selected} 项` : `共 ${count} 项` }),
+    el("span", { className: "status-summary", textContent: summary }),
     data.history.some((v) => v > 0) && sparklineSvg(data.history),
     el("strong", {}, icon("arrowDown"), `${fmtBytes(data.speed)}/s`),
     el("span", { className: "space" }),
@@ -549,7 +616,7 @@ function renderStatusBar(count, selected) {
         onClick: () => runSafe(flux.settings({ ...uiState.data.settings, postAction: "none" })),
       },
       icon("power"),
-      `${data.postActionSeconds} 秒后执行动作 · 点击取消`
+      `${data.postActionSeconds}s 后执行 · 取消`
     ),
     postSel,
     el(
@@ -563,9 +630,30 @@ function renderStatusBar(count, selected) {
 
 const rendered = {};
 
+function buildNavKey(tasks, settings, integration, deletedLen) {
+  let k = `${uiState.view}|${integration}|${deletedLen}|`;
+  for (const c of settings.categories || []) k += `${c.name}:${(c.extensions || []).join(",")};`;
+  for (const t of tasks) k += `${t.status[0]}${t.category};`;
+  return k;
+}
+
+function buildLayoutKey(filter, list, inspectTask) {
+  let k = `${filter}|${uiState.bannerError}|${uiState.inspectId}|`;
+  for (const id of uiState.selected) k += `${id},`;
+  k += "|";
+  for (const t of list) {
+    k += `${t.id}:${t.status}:${t.name}:${t.category}:${t.priority}:${t.hasHeaders ? 1 : 0}:${t.error || ""}:${uiState.files[t.id] || ""}:${uiState.busy.has(t.id) ? 1 : 0};`;
+  }
+  if (inspectTask) {
+    k += `|${inspectTask.url}|${inspectTask.path}|${inspectTask.limit}|${inspectTask.md5 || ""}|${inspectTask.sha256 || ""}|${inspectTask.expectedHash || ""}|${inspectTask.scheduled}`;
+  }
+  return k;
+}
+
 // A progress event changes numbers and bars. Keep inputs, scroll containers and
 // row actions mounted so a live download cannot interrupt typing or a click.
 function render() {
+  if (!uiState.data) return;
   const root = document.getElementById("root");
   const { tasks, settings, integration } = uiState.data;
   applyTheme(settings.theme);
@@ -580,7 +668,7 @@ function render() {
     root.replaceChildren(el("aside"), el("div", { className: "scrim", onClick: () => toggleNav(false) }), main);
   }
   const sidebar = root.querySelector("aside");
-  const navKey = JSON.stringify([uiState.view, settings.categories, integration, tasks.map(t => [t.status, t.category])]);
+  const navKey = buildNavKey(tasks, settings, integration, uiState.data.deleted?.length || 0);
   if (rendered.nav !== navKey) {
     const previous = sidebar.querySelector("[aria-current]")?.offsetTop;
     const next = renderSidebar();
@@ -593,29 +681,33 @@ function render() {
     if (hadFocus) current?.focus({ preventScroll: true });
     if (current && previous != null && previous !== current.offsetTop && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
       current.animate([{ transform: `translateY(${previous - current.offsetTop}px)` }, { transform: "none" }],
-        { duration: 240, easing: "cubic-bezier(.2,.8,.2,1)", pseudoElement: "::before" });
+        { duration: 180, easing: "cubic-bezier(.2,.8,.2,1)", pseudoElement: "::before" });
     }
   }
   const label = VIEWS.find(v => v.key === uiState.view)?.label || uiState.view;
-  main.querySelector("h1").textContent = uiState.view === "all" ? "全部任务" : label;
+  setText(main.querySelector("h1"), uiState.view === "all" ? "全部任务" : label);
+  setText(main.querySelector(".title-count"), list.length ? String(list.length) : "");
+  const deleted = uiState.view === "deleted";
+  main.querySelector(".bulk").hidden = deleted;
+  main.querySelector("#check-files").hidden = !deleted && uiState.view !== "done";
+  setText(main.querySelector(".sort option"), deleted ? "删除时间" : "添加时间");
   main.querySelector("#start-all").disabled = !tasks.some(t => ["paused", "error"].includes(t.status));
   main.querySelector("#pause-all").disabled = !tasks.some(t => ["running", "queued"].includes(t.status));
   const search = main.querySelector("input[type=search]");
   if (search.value !== uiState.query) search.value = uiState.query;
 
   const content = main.querySelector(".content");
-  const filter = JSON.stringify([uiState.view, uiState.query, uiState.sort]);
+  const filter = `${uiState.view}|${uiState.query}|${uiState.sort}`;
   const changedView = rendered.filter !== filter;
-  const layout = JSON.stringify([filter, uiState.bannerError, uiState.inspectId, [...uiState.selected],
-    list.map(t => [t.id, t.status, t.name, t.category, t.priority, t.hasHeaders, t.error]),
-    inspectTask && [inspectTask.url, inspectTask.path, inspectTask.limit, inspectTask.md5, inspectTask.sha256, inspectTask.expectedHash, inspectTask.scheduled]]);
+  const layout = buildLayoutKey(filter, list, inspectTask);
   if (rendered.layout !== layout) {
     const oldList = content.querySelector(".list");
     const scroll = changedView ? 0 : oldList?.scrollTop || 0;
     const focused = document.activeElement;
-    const rowId = focused.closest(".row")?.dataset.id;
-    const control = focused.getAttribute("aria-label") || focused.title;
+    const rowId = focused?.closest?.(".row")?.dataset.id;
+    const control = focused?.getAttribute?.("aria-label") || focused?.title;
     const openDetails = rendered.inspected !== inspectTask?.id;
+    rowCache.clear();
     const body = renderContent(list, visibleIds, selectedList, inspectTask);
     content.replaceChildren(...body);
     rendered.layout = layout;
@@ -629,16 +721,18 @@ function render() {
     }
     if (openDetails && inspectTask) {
       content.querySelector(".active")?.scrollIntoView({ block: "nearest" });
-      enter(content.querySelector(".inspector"), 8);
+      enter(content.querySelector(".inspector"), 5);
     }
-    if (changedView && focused !== search) enter(box || content.querySelector(".empty"), 5);
+    if (changedView && focused !== search) enter(box || content.querySelector(".empty"), 4);
   } else if (inspectTask) {
-    content.querySelector(".statistics").replaceWith(renderStatistics(inspectTask));
+    content.querySelector(".statistics")?.replaceWith(renderStatistics(inspectTask));
   }
-  const rows = content.querySelectorAll(".row[data-id]");
-  list.forEach((task, i) => updateProgress(rows[i], task));
+  if (!deleted) {
+    for (const task of list) updateProgress(rowCache.get(task.id), task);
+  }
+  const activeCount = tasks.reduce((n, t) => n + (t.status === "running" ? 1 : 0), 0);
   const footer = main.querySelector(".status");
-  const statusKey = [list.length, selectedList.length, settings.limit, settings.postAction, uiState.data.postActionSeconds].join("/");
+  const statusKey = `${list.length}/${selectedList.length}/${activeCount}/${settings.limit}/${settings.postAction}/${uiState.data.postActionSeconds || 0}`;
   if (rendered.status !== statusKey) {
     const status = renderStatusBar(list.length, selectedList.length);
     if (footer) footer.replaceWith(status);
@@ -646,7 +740,7 @@ function render() {
     rendered.status = statusKey;
   } else {
     const speed = footer.querySelector("strong");
-    speed.lastChild.textContent = `${fmtBytes(uiState.data.speed)}/s`;
+    setText(speed.lastChild, `${fmtBytes(uiState.data.speed)}/s`);
     const chart = footer.querySelector(".chart");
     if (uiState.data.history.some(v => v > 0)) {
       const next = sparklineSvg(uiState.data.history);
@@ -678,6 +772,10 @@ function renderContent(list, visibleIds, selectedList, inspectTask) {
     );
   }
 
+  if (uiState.view === "deleted") {
+    mainChildren.push(renderDeleted(list, selectedList));
+    return mainChildren;
+  }
   if (list.length > 0) {
     const commands = selectedList.length > 0 && el(
       "div",
@@ -916,26 +1014,152 @@ function openAddDialog(initialText = "", offer = null) {
   });
 }
 
+const FILE_LABEL = { local: "文件保留", recycled: "在回收站", missing: "文件缺失", changed: "文件已替换", unknown: "无法确认" };
+const fileIssue = (t) => t.status === "done" && ["recycled", "missing", "changed"].includes(uiState.files[t.id])
+  ? FILE_LABEL[uiState.files[t.id]] : "";
+
+let scan = 0;
+async function refreshFiles() {
+  const current = ++scan;
+  try {
+    const files = await flux.inspectFiles();
+    if (scan !== current) return;
+    uiState.files = files;
+  } catch (err) {
+    if (scan !== current) return;
+    uiState.files = Object.fromEntries((uiState.data.deleted || []).map(t => [t.id, "unknown"]));
+    uiState.bannerError = String(err);
+  }
+  render();
+}
+window.addEventListener("focus", () => {
+  if (uiState.data && ["done", "deleted"].includes(uiState.view)) refreshFiles();
+});
+
+async function applyHistory(tasks, kind) {
+  const work = tasks.filter(t => !uiState.busy.has(t.id));
+  if (!work.length) return;
+  for (const t of work) uiState.busy.add(t.id);
+  uiState.bannerError = "";
+  render();
+  const failures = [];
+  for (const task of work) {
+    try {
+      await flux.action(task.id, kind);
+      uiState.selected.delete(task.id);
+      delete uiState.files[task.id];
+    } catch (err) {
+      failures.push(`${task.name} · ${err}`);
+    } finally {
+      uiState.busy.delete(task.id);
+    }
+  }
+  if (failures.length) {
+    uiState.bannerError = (failures.length > 1 ? `${failures.length} 项失败，` : "") + failures[0];
+  }
+  render();
+  await refreshFiles();
+}
+
+function confirmPurge(tasks) {
+  showModal(close => el("form", {
+    onSubmit: e => {
+      e.preventDefault();
+      close();
+      const ids = tasks.map(t => t.id);
+      runSafe(flux.purge(ids).then(() => {
+        for (const id of ids) {
+          uiState.selected.delete(id);
+          delete uiState.files[id];
+        }
+        render();
+      }));
+    },
+  },
+  el("header", {}, el("h2", {}, "永久清除记录")),
+  el("div", { className: "fields" }, el("p", {},
+    `清除 ${tasks.length} 条记录后，无法再通过这些记录找回文件或重新下载。本地文件和 Windows 回收站中的文件会保留。`)),
+  el("footer", {}, el("button", { type: "button", onClick: close }, "取消"),
+    el("button", { type: "submit", className: "danger" }, "清除记录"))));
+}
+
+function renderDeleted(list, selected) {
+  if (!list.length) return el("section", { className: "empty" }, icon(uiState.query ? "searchX" : "trash"),
+    el("h2", {}, uiState.query ? "未找到匹配的记录" : "暂无已删除任务"),
+    uiState.query && el("button", { onClick: () => { uiState.query = ""; render(); } }, "清除搜索"));
+  const restorable = t => t.status === "done" && ["local", "recycled"].includes(uiState.files[t.id]);
+  const recoverable = selected.filter(restorable);
+  const busy = selected.some(t => uiState.busy.has(t.id));
+  const purge = selected.length ? selected : list;
+  const commands = el("div", { className: "commands history-tools" },
+    el("span", {}, selected.length ? `已选 ${selected.length} 项` : `共 ${list.length} 条记录`),
+    selected.length > 0 && el("button", { className: "quiet", disabled: !recoverable.length || busy,
+      onClick: () => applyHistory(recoverable, "restore") }, icon("undo"), `还原 (${recoverable.length})`),
+    selected.length > 0 && el("button", { className: "quiet", disabled: busy,
+      onClick: () => applyHistory(selected, "redownload") }, icon("refresh"), "重新下载"),
+    el("button", { className: "quiet red", disabled: purge.some(t => uiState.busy.has(t.id)),
+      onClick: () => confirmPurge(purge) }, icon("trash"), selected.length || uiState.query ? "清除记录" : "清空记录"));
+  const all = el("input", { type: "checkbox", checked: selected.length === list.length, "aria-label": "全选已删除任务",
+    onChange: e => {
+      uiState.selected.clear();
+      if (e.target.checked) list.forEach(t => uiState.selected.add(t.id));
+      render();
+    } });
+  all.indeterminate = selected.length > 0 && selected.length !== list.length;
+  const head = el("div", { className: "row table-head deleted-row" }, all,
+    ...["文件名", "文件状态", "删除时间", "操作"].map(label => el("span", {}, label)));
+  const rows = list.map(t => {
+    const checked = uiState.selected.has(t.id);
+    const pending = uiState.busy.has(t.id);
+    const source = t.status === "done" ? uiState.files[t.id] : "partial";
+    const label = source === "partial" ? (t.status === "error" ? "下载失败" : "未完成") : FILE_LABEL[source] || "检查中";
+    const date = new Date(t.deletedAt);
+    const toggle = () => { checked ? uiState.selected.delete(t.id) : uiState.selected.add(t.id); render(); };
+    const action = (kind, glyph, title, primary = false) => el("button", {
+      className: primary ? "quiet recovery" : "icon", disabled: pending, title, "aria-label": title,
+      onClick: e => { e.stopPropagation(); kind === "purge" ? confirmPurge([t]) : applyHistory([t], kind); }
+    }, icon(glyph), primary && title);
+    const restore = restorable(t);
+    const ext = t.name.match(/\.([a-z0-9]{1,4})$/i)?.[1].toUpperCase();
+    return el("div", { className: `row deleted-row ${checked ? "highlight" : ""}`, "data-id": t.id, onClick: toggle },
+      el("input", { type: "checkbox", checked, "aria-label": `选择 ${t.name}`, onClick: e => e.stopPropagation(), onChange: toggle }),
+      el("div", { className: "deleted-file" },
+        el("span", { className: "file-icon " + (CAT_META[t.category]?.color || "grey") }, ext || icon("download")),
+        el("div", { className: "file-info" },
+          el("div", { className: "file-title" }, el("b", { title: t.name }, t.name)),
+          el("span", { className: "file-size", title: t.path }, `${fmtBytes(t.done)} · ${t.path}`))),
+      el("span", { className: "file-state " + source }, pending ? "处理中" : label),
+      el("time", { title: date.toLocaleString(), dateTime: date.toISOString() },
+        date.toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false })),
+      el("div", { className: "actions" },
+        restore && action("restore", "undo", "还原", true),
+        source && action("redownload", "refresh", "重新下载", !restore),
+        action("purge", "x", "清除记录")));
+  });
+  return el("div", { className: "workspace" }, commands, el("div", { className: "list" }, head, rows));
+}
+
+
 function openRemoveDialog(tasks) {
   showModal((close) => {
     const deleteFile = el("input", { type: "checkbox" });
+    const completed = tasks.filter(t => t.status === "done");
     return el(
       "form",
       {
         onSubmit: async (e) => {
           e.preventDefault();
-          const kind = deleteFile.checked ? "remove_with_file" : "remove";
-          await runSafe(Promise.all(tasks.map((t) => flux.action(t.id, kind))));
-          for (const t of tasks) uiState.selected.delete(t.id);
           close();
+          await applyHistory(tasks, deleteFile.checked ? "remove_with_file" : "remove");
         },
       },
       el("header", {}, el("h2", { textContent: `移除 ${tasks.length} 个任务` }), el("button", { type: "button", className: "icon", onClick: close }, icon("x"))),
       el(
         "div",
         { className: "fields" },
-        el("p", { textContent: tasks.length === 1 ? `确定移除「${tasks[0].name}」？` : `确定移除选中的 ${tasks.length} 个任务？` }),
-        el("label", { className: "check" }, deleteFile, "同时将本地已下载文件移至回收站")
+        el("p", { textContent: tasks.length === 1 ? `将「${tasks[0].name}」移至“已删除”？` : `将选中的 ${tasks.length} 个任务移至“已删除”？` }),
+        completed.length < tasks.length && el("p", {}, "未完成任务会停止并清理临时数据，之后可重新下载。"),
+        completed.length > 0 && el("label", { className: "check" }, deleteFile, "同时将已完成的本地文件移至 Windows 回收站")
       ),
       el("footer", {}, el("button", { type: "button", onClick: close }, "取消"), el("button", { type: "submit", className: "danger", textContent: "确定移除" }))
     );
@@ -1186,19 +1410,68 @@ window.addEventListener("drop", async (e) => {
   }
 });
 
-// Ctrl+N shortcut
+// Utility keyboard shortcuts: Ctrl+N (new), Ctrl+F / '/' (search), Delete (remove), Escape
 window.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") toggleNav(false);
+  const hasDialog = Boolean(document.querySelector("dialog[open]"));
+  const inField = e.target?.matches?.("input, textarea, select, [contenteditable]");
+
+  if (e.key === "Escape" && !hasDialog) {
+    if (document.getElementById("root")?.classList.contains("nav-open")) {
+      toggleNav(false);
+    } else if (uiState.query) {
+      uiState.query = "";
+      render();
+    } else if (uiState.inspectId) {
+      uiState.inspectId = "";
+      render();
+    }
+    return;
+  }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
     e.preventDefault();
     if (uiState.data) openAddDialog("");
+    return;
+  }
+  if (((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") || (!inField && !hasDialog && e.key === "/")) {
+    const search = document.getElementById("task-search");
+    if (search) {
+      e.preventDefault();
+      search.focus();
+      search.select();
+    }
+    return;
+  }
+  if (e.key === "Delete" && !inField && !hasDialog && uiState.selected.size > 0 && uiState.data) {
+    const selected = filteredTasks().filter((t) => uiState.selected.has(t.id));
+    if (!selected.length) return;
+    e.preventDefault();
+    if (uiState.view === "deleted") confirmPurge(selected);
+    else openRemoveDialog(selected);
+  }
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && deferredRender) {
+    deferredRender = false;
+    render();
   }
 });
 
 async function bootstrap() {
   await flux.onState((snap) => {
+    const previous = uiState.data;
     uiState.data = snap;
+    if (document.hidden && !snap.offers?.length) {
+      deferredRender = true;
+      return;
+    }
+    deferredRender = false;
     render();
+    if ((uiState.view === "deleted" && snap.deleted?.length > (previous?.deleted?.length || 0))
+        || (uiState.view === "done" && snap.tasks.filter(t => t.status === "done").length >
+            (previous?.tasks.filter(t => t.status === "done").length || 0))) {
+      refreshFiles();
+    }
   });
   uiState.data = await flux.getState();
   render();

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const WRITE_BATCH: usize = 256 * 1024;
+const WRITE_BATCH: usize = 512 * 1024;
 const MIN_CHUNK_SIZE: u64 = 1024 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -293,7 +293,7 @@ fn maybe_emit_filename(http: &HttpCtx, resp: &Response, final_url: &url::Url, jo
 }
 
 enum ProbeOutcome {
-    Done,
+    Stream(Response),
     Hls,
     Full,
     Ranges {
@@ -304,16 +304,32 @@ enum ProbeOutcome {
     },
 }
 
-async fn download_http(http: &HttpCtx, out: &mut Output, job: &TransferJob) -> Result<(), EngineErr> {
-    if http.origin_url.path().to_ascii_lowercase().ends_with(".m3u8") {
+async fn download_http(
+    http: &HttpCtx,
+    out: &mut Output,
+    job: &TransferJob,
+) -> Result<(), EngineErr> {
+    if http
+        .origin_url
+        .path()
+        .to_ascii_lowercase()
+        .ends_with(".m3u8")
+    {
         return download_hls(http, out, job.hls_variant).await;
     }
 
     let probe = http
         .retry(|| async {
-            let opened = http.open(&http.origin_url, Some("bytes=0-0"), None).await?;
+            // Generated GitHub archives ignore Range. Start their actual GET immediately.
+            let archive = http.origin_url.host_str() == Some("codeload.github.com")
+                && matches!(
+                    http.origin_url.path_segments().and_then(|mut p| p.nth(2)),
+                    Some("zip" | "tar.gz" | "legacy.zip" | "legacy.tar.gz")
+                );
+            let range = (!archive).then_some("bytes=0-0");
+            let opened = http.open(&http.origin_url, range, None).await?;
             let code = opened.response.status().as_u16();
-            if matches!(code, 400 | 403 | 405 | 416 | 501) {
+            if range.is_some() && matches!(code, 400 | 403 | 405 | 416 | 501) {
                 return Ok(ProbeOutcome::Full);
             }
             assert_status(&opened.response)?;
@@ -322,19 +338,26 @@ async fn download_http(http: &HttpCtx, out: &mut Output, job: &TransferJob) -> R
                 return Ok(ProbeOutcome::Hls);
             }
             if code == 200 {
-                single_stream(http, out, opened.response).await?;
-                return Ok(ProbeOutcome::Done);
+                return Ok(ProbeOutcome::Stream(opened.response));
             }
             let br = parse_content_range(&opened.response);
             let encoded = is_encoded(&opened.response);
             match br {
                 Some(r) if !encoded && r.start == 0 && r.end == 0 && r.total.is_some() => {
                     let token = validator(&opened.response);
+                    let final_url = opened.final_url;
+                    let trusted = opened.trusted;
+                    let total = r.total.unwrap();
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(400),
+                        opened.response.bytes(),
+                    )
+                    .await;
                     http.announce()?;
                     Ok(ProbeOutcome::Ranges {
-                        final_url: opened.final_url,
-                        trusted: opened.trusted,
-                        total: r.total.unwrap(),
+                        final_url,
+                        trusted,
+                        total,
                         token,
                     })
                 }
@@ -344,7 +367,7 @@ async fn download_http(http: &HttpCtx, out: &mut Output, job: &TransferJob) -> R
         .await?;
 
     match probe {
-        ProbeOutcome::Done => Ok(()),
+        ProbeOutcome::Stream(response) => single_stream(http, out, Some(response)).await,
         ProbeOutcome::Hls => download_hls(http, out, job.hls_variant).await,
         ProbeOutcome::Ranges {
             final_url,
@@ -352,23 +375,15 @@ async fn download_http(http: &HttpCtx, out: &mut Output, job: &TransferJob) -> R
             total,
             token,
         } => {
-            match download_ranges(http, out, &final_url, trusted, total, &token, job.threads).await {
+            match download_ranges(http, out, &final_url, trusted, total, &token, job.threads).await
+            {
                 Ok(()) => Ok(()),
-                Err(EngineErr::FullDownloadRequired) => download_full_single(http, out).await,
+                Err(EngineErr::FullDownloadRequired) => single_stream(http, out, None).await,
                 Err(e) => Err(e),
             }
         }
-        ProbeOutcome::Full => download_full_single(http, out).await,
+        ProbeOutcome::Full => single_stream(http, out, None).await,
     }
-}
-
-async fn download_full_single(http: &HttpCtx, out: &mut Output) -> Result<(), EngineErr> {
-    http.retry(|| async {
-        let opened = http.open(&http.origin_url, None, None).await?;
-        assert_status(&opened.response)?;
-        single_stream(http, out, opened.response).await
-    })
-    .await
 }
 
 // Coalesce network frames before crossing the blocking file-I/O boundary.
@@ -377,6 +392,7 @@ async fn download_full_single(http: &HttpCtx, out: &mut Output) -> Result<(), En
 struct BufferedBody {
     response: Response,
     pending: bytes::Bytes,
+    failed: bool,
 }
 
 impl BufferedBody {
@@ -384,6 +400,7 @@ impl BufferedBody {
         Self {
             response,
             pending: bytes::Bytes::new(),
+            failed: false,
         }
     }
 
@@ -394,15 +411,26 @@ impl BufferedBody {
         while buf.len() < capacity {
             check_cancel(&http.cancel)?;
             if self.pending.is_empty() {
-                let Some(data) = self
-                    .response
-                    .chunk()
-                    .await
-                    .map_err(|_| EngineErr::Retryable("传输中断，响应数据不完整".into()))?
-                else {
-                    break;
+                if self.failed {
+                    return Err(EngineErr::Retryable("传输中断，响应数据不完整".into()));
+                }
+                // Flush a short burst even if the next network frame stalls.
+                let read = tokio::select! {
+                    result = self.response.chunk() => result,
+                    _ = crate::engine::wait_cancel(http.cancel.clone()) => return Err(EngineErr::Aborted),
+                    _ = tokio::time::sleep_until((start + PROGRESS_INTERVAL).into()), if !buf.is_empty() => break,
                 };
-                self.pending = data;
+                match read {
+                    Ok(Some(data)) => self.pending = data,
+                    Ok(None) => break,
+                    Err(_) => {
+                        self.failed = true;
+                        if !buf.is_empty() {
+                            break;
+                        }
+                        continue;
+                    }
+                }
             }
             let n = self.pending.len().min(capacity - buf.len());
             http.pace(n).await?;
@@ -421,67 +449,174 @@ impl BufferedBody {
     }
 }
 
-async fn single_stream(http: &HttpCtx, out: &Output, resp: Response) -> Result<(), EngineErr> {
-    if resp.status().as_u16() != 200 || !header_str(&resp, "content-range").is_empty() {
-        return Err(EngineErr::Fatal("服务器返回了不完整的文件".into()));
+#[derive(Default)]
+struct StreamCursor {
+    verified: u64,
+    retained: u64,
+    total: Option<u64>,
+    identity: Option<(url::Url, String)>,
+}
+
+impl StreamCursor {
+    fn report(&self, http: &HttpCtx) {
+        let _ = http.event_tx.send(EngineEvent::StreamProgress {
+            verified: self.verified,
+            retained: self.retained,
+            total: self.total.unwrap_or(0),
+        });
     }
-    let total = if is_encoded(&resp) {
-        None
-    } else {
-        content_length(&resp)
-    };
-    http.announce()?;
-    out.reset()?;
 
-    let mut done = 0u64;
-    let total_val = total.unwrap_or(0);
-    let _ = http.event_tx.send(EngineEvent::Progress {
-        done: 0,
-        total: total_val,
-        parts: vec![0.0],
-    });
+    fn suffix_total(&self, resp: &Response) -> Option<u64> {
+        let (url, etag) = self.identity.as_ref()?;
+        let range = parse_content_range(resp)?;
+        let total = range.total?;
+        (resp.status().as_u16() == 206
+            && resp.url() == url
+            && !is_encoded(resp)
+            && header_str(resp, "etag") == etag
+            && range.start == self.verified
+            && range.end.checked_add(1) == Some(total)
+            && self.total.is_none_or(|old| old == total))
+        .then_some(total)
+    }
 
-    let mut last_emit = Instant::now();
-    let mut body = BufferedBody::new(resp);
-    loop {
-        let chunk = body.read(http, u64::MAX).await?;
-        if chunk.is_empty() {
-            break;
-        }
-        if let Some(exp) = total {
-            if done + chunk.len() as u64 > exp {
-                return Err(EngineErr::Retryable("响应超出文件长度".into()));
+    async fn reopen(&mut self, http: &HttpCtx) -> Result<Response, EngineErr> {
+        // Only splice a suffix onto bytes from the same URL and strong ETag.
+        let partial = self.verified > 0 && self.total != Some(self.verified);
+        if let Some((_, etag)) = self.identity.as_ref().filter(|_| partial) {
+            let range = format!("bytes={}-", self.verified);
+            let resp = http
+                .open(&http.origin_url, Some(&range), Some(etag))
+                .await?
+                .response;
+            match resp.status().as_u16() {
+                200 => return Ok(resp),
+                206 => {
+                    if let Some(total) = self.suffix_total(&resp) {
+                        self.total = Some(total);
+                        self.retained = self.retained.min(total);
+                        return Ok(resp);
+                    }
+                }
+                400 | 403 | 405 | 412 | 416 | 501 => {}
+                _ => assert_status(&resp)?,
             }
         }
-        let n = chunk.len() as u64;
-        out.write_at(done, chunk).await?;
-        done += n;
-        if last_emit.elapsed().as_millis() >= 100 {
-            last_emit = Instant::now();
-            let ratio = if total_val > 0 {
-                done as f32 / total_val as f32
-            } else {
-                0.0
-            };
-            let _ = http.event_tx.send(EngineEvent::Progress {
-                done,
-                total: total_val,
-                parts: vec![ratio],
-            });
+        let full = http.open(&http.origin_url, None, None).await?.response;
+        if full.status().as_u16() == 206 {
+            return Err(EngineErr::Fatal("服务器返回了不完整的文件".into()));
         }
+        Ok(full)
     }
 
-    if let Some(exp) = total {
-        if done != exp {
+    async fn receive(
+        &mut self,
+        http: &HttpCtx,
+        out: &Output,
+        first: Option<Response>,
+    ) -> Result<(), EngineErr> {
+        let resp = match first {
+            Some(resp) => resp,
+            None => self.reopen(http).await?,
+        };
+        assert_status(&resp)?;
+        if resp.status().as_u16() == 200 {
+            if !header_str(&resp, "content-range").is_empty() {
+                return Err(EngineErr::Fatal("服务器返回了不完整的文件".into()));
+            }
+            let token = header_str(&resp, "etag");
+            self.identity = (!is_encoded(&resp)
+                && token.len() >= 2
+                && token.starts_with('"')
+                && token.ends_with('"'))
+            .then(|| (resp.url().clone(), token.to_owned()));
+            self.total = if is_encoded(&resp) {
+                None
+            } else {
+                content_length(&resp)
+            };
+            if let Some(total) = self.total {
+                out.check_space(total)?;
+            }
+            self.verified = 0;
+            // A preallocated multi-range file can contain holes, never count it as a prefix.
+            if out.meta_path.exists() {
+                out.reset()?;
+            }
+            self.retained = out.temp_len().min(self.total.unwrap_or(u64::MAX));
+        }
+        http.announce()?;
+        self.report(http);
+        let mut last_emit = Instant::now();
+        let mut body = BufferedBody::new(resp);
+        loop {
+            let chunk = body.read(http, u64::MAX).await?;
+            if chunk.is_empty() {
+                break;
+            }
+            let next = self.verified + chunk.len() as u64;
+            if self.total.is_some_and(|size| next > size) {
+                return Err(EngineErr::Retryable("响应超出文件长度".into()));
+            }
+            let overlap = (self.retained.min(next) - self.verified) as usize;
+            let mut skip = overlap;
+            if overlap > 0
+                && !out
+                    .matches_at(self.verified, chunk.slice(..overlap))
+                    .await?
+            {
+                // The representation changed. Only the already compared prefix is valid.
+                out.set_len(self.verified)?;
+                self.retained = self.verified;
+                skip = 0;
+            }
+            if skip < chunk.len() {
+                out.write_at(self.verified + skip as u64, chunk.slice(skip..))
+                    .await?;
+            }
+            self.verified = next;
+            self.retained = self.retained.max(next);
+            if last_emit.elapsed() >= PROGRESS_INTERVAL {
+                self.report(http);
+                last_emit = Instant::now();
+            }
+        }
+        if self.total.is_some_and(|expected| self.verified != expected) {
             return Err(EngineErr::Retryable("文件长度不符".into()));
         }
+        out.set_len(self.verified)?;
+        self.retained = self.verified;
+        self.total = Some(self.verified);
+        self.report(http);
+        Ok(())
     }
-    let _ = http.event_tx.send(EngineEvent::Progress {
-        done,
-        total: done,
-        parts: vec![1.0],
-    });
-    Ok(())
+}
+
+async fn single_stream(
+    http: &HttpCtx,
+    out: &Output,
+    mut first: Option<Response>,
+) -> Result<(), EngineErr> {
+    let mut cursor = StreamCursor::default();
+    let mut attempt = 0;
+    loop {
+        check_cancel(&http.cancel)?;
+        match cursor.receive(http, out, first.take()).await {
+            Err(EngineErr::Retryable(_)) if attempt < http.retries => {
+                if cursor.retained > 0 {
+                    cursor.report(http);
+                }
+                attempt += 1;
+                http.backoff(attempt, true).await?;
+            }
+            result => {
+                if result.is_err() && cursor.retained > 0 {
+                    cursor.report(http);
+                }
+                return result;
+            }
+        }
+    }
 }
 
 struct Concurrency {
@@ -602,28 +737,85 @@ impl RangeSource<'_> {
                 if self.aborted.load(Ordering::Relaxed) {
                     return Err(EngineErr::Aborted);
                 }
-                let mut pos = current.load(Ordering::Acquire);
+                let mut read_pos = current.load(Ordering::Acquire);
                 let bound = end.load(Ordering::Acquire);
-                if pos >= bound {
+                if read_pos >= bound {
                     return Ok(());
                 }
-                let mut body = BufferedBody::new(self.open(pos, bound).await?);
-                while pos < end.load(Ordering::Acquire) {
+                let mut body = BufferedBody::new(self.open(read_pos, bound).await?);
+                let mut inflight: Option<tokio::task::JoinHandle<Result<u64, EngineErr>>> = None;
+                let mut loop_err: Option<EngineErr> = None;
+
+                while read_pos < end.load(Ordering::Acquire) {
                     if self.aborted.load(Ordering::Relaxed) {
-                        return Err(EngineErr::Aborted);
+                        loop_err = Some(EngineErr::Aborted);
+                        break;
                     }
-                    let data = body
-                        .read(self.http, end.load(Ordering::Acquire) - pos)
-                        .await?;
-                    if data.is_empty() {
-                        return Err(EngineErr::Retryable("分段数据不完整".into()));
+                    let rem = end.load(Ordering::Acquire).saturating_sub(read_pos);
+                    if rem == 0 {
+                        break;
                     }
-                    let n = data.len() as u64;
-                    out.write_at(pos, data).await?;
-                    pos += n;
-                    current.store(pos, Ordering::Release);
+                    match body.read(self.http, rem).await {
+                        Ok(data) if data.is_empty() => {
+                            loop_err = Some(EngineErr::Retryable("分段数据不完整".into()));
+                            break;
+                        }
+                        Ok(data) => {
+                            if let Some(prev) = inflight.take() {
+                                match prev.await {
+                                    Ok(Ok(committed)) => current.store(committed, Ordering::Release),
+                                    Ok(Err(e)) => {
+                                        loop_err = Some(e);
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        loop_err = Some(EngineErr::Fatal(format!("写入任务异常: {e}")));
+                                        break;
+                                    }
+                                }
+                            }
+                            let cur_end = end.load(Ordering::Acquire);
+                            if read_pos >= cur_end {
+                                break;
+                            }
+                            let allowed = (cur_end - read_pos) as usize;
+                            let slice = if data.len() > allowed {
+                                data.slice(..allowed)
+                            } else {
+                                data
+                            };
+                            let write_pos = read_pos;
+                            read_pos += slice.len() as u64;
+                            match out.spawn_write_at(write_pos, slice) {
+                                Ok(h) => inflight = Some(h),
+                                Err(e) => {
+                                    loop_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            loop_err = Some(e);
+                            break;
+                        }
+                    }
                 }
-                Ok(())
+
+                if let Some(prev) = inflight.take() {
+                    match prev.await {
+                        Ok(Ok(committed)) => current.store(committed, Ordering::Release),
+                        Ok(Err(e)) if loop_err.is_none() => loop_err = Some(e),
+                        Err(e) if loop_err.is_none() => {
+                            loop_err = Some(EngineErr::Fatal(format!("写入任务异常: {e}")));
+                        }
+                        _ => {}
+                    }
+                }
+
+                match loop_err {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                }
             })
             .await;
         (idx, result)
@@ -664,6 +856,7 @@ async fn download_ranges(
     let scheduler = if let Some(s) = restored {
         s
     } else {
+        out.check_space(total)?;
         out.reset()?;
         out.set_len(total)?;
         RangeScheduler::from_initial(key, total, token.to_string(), threads)
@@ -727,7 +920,7 @@ async fn download_ranges(
             _ = tick.tick(), if error.is_none() => {
                 let (done, parts, meta) = scheduler.snapshot();
                 let elapsed = control.sampled.elapsed();
-                if elapsed >= Duration::from_millis(400) {
+                if elapsed >= Duration::from_millis(200) {
                     control.sample(done, elapsed);
                 }
                 let _ = http.event_tx.send(EngineEvent::Progress {done, total, parts});
@@ -859,6 +1052,207 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::{mpsc, watch};
+
+    async fn replay_responses(
+        responses: Vec<&'static str>,
+        expected: &[u8],
+    ) -> (Vec<String>, Vec<EngineEvent>) {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/archive", server.local_addr().unwrap());
+        let serve = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for response in responses {
+                let (socket, _) = server.accept().await.unwrap();
+                let mut io = BufReader::new(socket);
+                let mut request = String::new();
+                while !request.ends_with("\r\n\r\n") {
+                    assert!(io.read_line(&mut request).await.unwrap() > 0);
+                }
+                requests.push(request.to_lowercase());
+                io.get_mut().write_all(response.as_bytes()).await.unwrap();
+                io.get_mut().shutdown().await.unwrap();
+            }
+            requests
+        });
+        let path = std::env::temp_dir().join(format!("flux-stream-{}.bin", uuid::Uuid::new_v4()));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_cancel, cancel) = watch::channel(false);
+        let http = HttpCtx::new(
+            &[],
+            url.parse().unwrap(),
+            HashMap::new(),
+            2,
+            false,
+            0,
+            cancel,
+            RateLimiter::new(0),
+            RateLimiter::new(0),
+            tx,
+        )
+        .unwrap();
+        let job = TransferJob {
+            path: path.clone(),
+            threads: 8,
+            expected_hash: None,
+            hls_variant: None,
+            has_custom_name: true,
+            ticket: None,
+        };
+        let requests = tokio::time::timeout(Duration::from_secs(6), async {
+            run_transfer(http, job).await;
+            serve.await.unwrap()
+        })
+        .await
+        .unwrap();
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let EngineEvent::Error(err) = &ev {
+                panic!("{err}");
+            }
+            events.push(ev);
+        }
+        assert!(matches!(events.last(), Some(EngineEvent::Done { .. })));
+        let data = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(data, expected);
+        (requests, events)
+    }
+
+    const CUT: &str = "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 6\r\n\r\nabc";
+
+    #[tokio::test]
+    async fn interrupted_single_resumes_verified_suffix() {
+        let (req, events) = replay_responses(vec![
+            CUT,
+            "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 3\r\n\r\ndef",
+        ], b"abcdef").await;
+        assert!(req[1].contains("range: bytes=3-\r\n"));
+        assert!(req[1].contains("if-range: \"v1\""));
+        assert!(events
+            .iter()
+            .any(|ev| matches!(ev, EngineEvent::Retrying(1))));
+    }
+
+    #[tokio::test]
+    async fn ignored_resume_range_reuses_full_response() {
+        let (req, events) = replay_responses(
+            vec![CUT, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabcdef"],
+            b"abcdef",
+        )
+        .await;
+        assert!(req[1].contains("range: bytes=3-\r\n"));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            EngineEvent::StreamProgress {
+                verified: 0,
+                retained: 3,
+                total: 6
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn wrong_resume_offset_never_splices_the_response() {
+        let (req, _) = replay_responses(vec![
+            CUT,
+            "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes 2-5/6\r\nContent-Length: 4\r\n\r\noops",
+            "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabcdef",
+        ], b"abcdef").await;
+        assert!(!req[2].contains("range:"));
+    }
+
+    #[tokio::test]
+    async fn changed_validator_discards_suffix_and_replaces_shorter_file() {
+        let (req, _) = replay_responses(vec![
+            CUT,
+            "HTTP/1.1 206 Partial Content\r\nETag: \"v2\"\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 3\r\n\r\nxyz",
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nxy",
+        ], b"xy").await;
+        assert!(!req[2].contains("range:"));
+    }
+
+    #[tokio::test]
+    async fn chunked_replay_retains_prefix_without_trusting_weak_etag() {
+        let (req, events) = replay_responses(
+            vec![
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nETag: W/\"v1\"\r\n\r\n3\r\nabc\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nabcdef\r\n0\r\n\r\n",
+        ],
+            b"abcdef",
+        )
+        .await;
+        assert!(!req[1].contains("range:"));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            EngineEvent::StreamProgress {
+                verified: 0,
+                retained: 3,
+                total: 0
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn short_burst_is_written_before_server_resumes_and_pause_interrupts_stall() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/slow", server.local_addr().unwrap());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (stop, cancel) = watch::channel(false);
+        let http = HttpCtx::new(
+            &[],
+            url.parse().unwrap(),
+            HashMap::new(),
+            1,
+            false,
+            0,
+            cancel,
+            RateLimiter::new(0),
+            RateLimiter::new(0),
+            tx,
+        )
+        .unwrap();
+        let path = std::env::temp_dir().join(format!("flux-stall-{}.bin", uuid::Uuid::new_v4()));
+        let transfer = tokio::spawn(run_transfer(
+            http,
+            TransferJob {
+                path: path.clone(),
+                threads: 1,
+                expected_hash: None,
+                hls_variant: None,
+                has_custom_name: true,
+                ticket: None,
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let (mut socket, _) = server.accept().await.unwrap();
+            socket.readable().await.unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n")
+                .await
+                .unwrap();
+            loop {
+                if let EngineEvent::StreamProgress {
+                    verified: 3,
+                    total: 0,
+                    ..
+                } = rx.recv().await.unwrap()
+                {
+                    break;
+                }
+            }
+            stop.send(true).unwrap();
+            transfer.await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert!(!path.exists());
+        assert_eq!(
+            std::fs::read(Output::new(path.clone()).temp_path).unwrap(),
+            b"abc"
+        );
+        crate::engine::output::cleanup(&path);
+    }
 
     #[tokio::test]
     async fn browser_stream_waits_for_commit_before_second_pull() {

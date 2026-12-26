@@ -23,14 +23,16 @@ mod imp {
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, OpenClipboard,
+        CloseClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
     };
-    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows_sys::Win32::System::Memory::{
+        GetProcessHeap, GlobalLock, GlobalUnlock, HeapCompact,
+    };
     use windows_sys::Win32::System::Power::SetSuspendState;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
     use windows_sys::Win32::UI::Shell::{
         ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems,
-        SHFileOperationW, ShellExecuteW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI,
-        FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW,
+        ShellExecuteW,
     };
     use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONASTERISK, SW_SHOWNORMAL};
@@ -244,6 +246,20 @@ mod imp {
         }
     }
 
+    pub fn clipboard_sequence() -> u32 {
+        unsafe { GetClipboardSequenceNumber() }
+    }
+
+    pub fn trim_process_memory() {
+        unsafe {
+            let heap = GetProcessHeap();
+            if !heap.is_null() {
+                let _ = HeapCompact(heap, 0);
+            }
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    }
+
     pub fn get_clipboard_text() -> Option<String> {
         unsafe {
             if OpenClipboard(0 as HWND) == 0 {
@@ -319,31 +335,6 @@ mod imp {
             Err("无法打开目标路径".into())
         } else {
             Ok(())
-        }
-    }
-
-    pub fn trash_file(path: &Path) -> Result<(), String> {
-        if !path.exists() {
-            return Ok(());
-        }
-        let mut from: Vec<u16> = path.as_os_str().encode_wide().collect();
-        from.push(0);
-        from.push(0);
-        let mut op = SHFILEOPSTRUCTW {
-            hwnd: 0 as HWND,
-            wFunc: FO_DELETE,
-            pFrom: from.as_ptr(),
-            pTo: null(),
-            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16,
-            fAnyOperationsAborted: 0,
-            hNameMappings: null_mut(),
-            lpszProgressTitle: null(),
-        };
-        let rc = unsafe { SHFileOperationW(&mut op) };
-        if rc == 0 && !path.exists() {
-            Ok(())
-        } else {
-            fs::remove_file(path).map_err(|e| format!("删除文件失败: {e}"))
         }
     }
 
@@ -488,14 +479,12 @@ mod imp {
     pub fn parse_proxy_routes(_raw: &str, _https: bool) -> Vec<String> { Vec::new() }
     pub fn resolve_system_proxy(_target_url: &str) -> Vec<String> { Vec::new() }
     pub fn free_disk_space(_dir: &Path) -> Option<u64> { None }
+    pub fn clipboard_sequence() -> u32 { 0 }
+    pub fn trim_process_memory() {}
     pub fn get_clipboard_text() -> Option<String> { None }
     pub fn write_zone_identifier(_path: &Path) {}
     pub fn reveal_in_folder(_path: &Path) -> Result<(), String> { Ok(()) }
     pub fn open_path(_path: &Path) -> Result<(), String> { Ok(()) }
-    pub fn trash_file(path: &Path) -> Result<(), String> {
-        if path.exists() { std::fs::remove_file(path).map_err(|e| e.to_string())?; }
-        Ok(())
-    }
     pub fn set_autostart(_enabled: bool, _exe: &Path) -> Result<(), String> { Ok(()) }
     pub fn run_post_action(_action: PostAction) {}
     pub fn registered_host(_manifest_path: &Path) -> bool { false }

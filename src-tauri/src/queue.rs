@@ -1,16 +1,16 @@
 use crate::bridge::{IncomingOffer, Ticket, TicketEvent, TicketReply};
-use crate::engine::output::{cleanup, compute_file_hashes};
+use crate::engine::output::compute_file_hashes;
 use crate::engine::transfer::{run_transfer, TransferJob};
-use crate::engine::{EngineEvent, HttpCtx, RateLimiter};
+use crate::engine::{ClientPool, EngineEvent, HttpCtx, RateLimiter};
 use crate::model::{
     create_task, match_category, now_ms, reserve_paths, sanitize_custom_headers, sanitize_filename,
     unique_file, validate_http_url, validate_proxy_url, validate_settings, AddInput, Offer,
-    PostAction, Settings, StateSnapshot, Task, TaskStatus,
+    PostAction, Settings, StateSnapshot, Task, TaskStatus, TransferPhase,
 };
 use crate::storage::Storage;
 use crate::win::{
     registered_host, resolve_system_proxy, run_post_action,
-    set_autostart, trash_file, write_zone_identifier,
+    set_autostart, trim_process_memory, write_zone_identifier,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -21,6 +21,8 @@ use tokio::sync::{mpsc, watch, Mutex};
 use url::Url;
 
 pub struct ActiveJob {
+    stream_offset: Option<u64>,
+    last_progress: Instant,
     cancel_tx: watch::Sender<bool>,
     task_limiter: RateLimiter,
     stop_kind: Option<String>,
@@ -30,15 +32,20 @@ pub struct QueueState {
     pub store: Storage,
     pub settings: Settings,
     pub tasks: Vec<Task>,
+    pub deleted: Vec<Task>,
+    pub file_jobs: HashMap<String, PathBuf>,
     pub headers: HashMap<String, HashMap<String, String>>,
     pub pending: HashMap<String, (Offer, Ticket)>,
     pub tickets: HashMap<String, Ticket>,
     pub active: HashMap<String, ActiveJob>,
     pub last_done: HashMap<String, u64>,
+    pub client_pool: ClientPool,
     pub global_limiter: RateLimiter,
     pub history: Vec<u64>,
     pub speed: u64,
     pub sample_at: Instant,
+    pub idle_since: Option<Instant>,
+    pub compacted: bool,
     pub integration: bool,
     pub post_action_at: Option<u64>,
     pub exiting: bool,
@@ -54,21 +61,36 @@ impl QueueState {
         engine_tx: mpsc::UnboundedSender<(String, EngineEvent)>,
     ) -> Self {
         let (settings, tasks, headers) = store.load();
+        let (mut deleted, mut tasks): (Vec<_>, Vec<_>) =
+            tasks.into_iter().partition(|t| t.deleted_at.is_some());
+        deleted.sort_by_key(|t| std::cmp::Reverse(t.deleted_at));
+        // Migrate completed downloads saved before file identities were recorded.
+        for t in &mut tasks {
+            if t.status == TaskStatus::Done && t.file_id.is_none()
+                && fs::metadata(&t.path).is_ok_and(|m| m.len() == t.done) {
+                t.file_id = crate::recycle::stamp(Path::new(&t.path));
+            }
+        }
         let integration = registered_host(&manifest_path);
         let global_limiter = RateLimiter::new(settings.limit);
         Self {
             store,
             settings,
             tasks,
+            deleted,
+            file_jobs: HashMap::new(),
             headers,
             pending: HashMap::new(),
             tickets: HashMap::new(),
             active: HashMap::new(),
             last_done: HashMap::new(),
+            client_pool: ClientPool::default(),
             global_limiter,
             history: Vec::new(),
             speed: 0,
             sample_at: Instant::now(),
+            idle_since: Some(Instant::now()),
+            compacted: false,
             integration,
             post_action_at: None,
             exiting: false,
@@ -90,6 +112,7 @@ impl QueueState {
         });
         StateSnapshot {
             tasks: self.tasks.clone(),
+            deleted: self.deleted.clone(),
             settings: self.settings.clone(),
             offers,
             history: self.history.clone(),
@@ -101,7 +124,23 @@ impl QueueState {
     }
 
     pub fn save_disk(&self) {
-        let _ = self.store.save(&self.settings, &self.tasks, &self.headers);
+        let _ = self.persist();
+    }
+
+    pub(crate) fn persist(&self) -> Result<(), String> {
+        self.store.save(&self.settings, self.tasks.iter().chain(&self.deleted), &self.headers)
+    }
+
+    pub(crate) fn reserved(&self) -> std::collections::HashSet<String> {
+        let mut used = reserve_paths(&self.tasks);
+        for path in self.file_jobs.values() {
+            let path = path.to_string_lossy().to_ascii_lowercase();
+            used.insert(format!("{path}.part"));
+            used.insert(format!("{path}.part.json"));
+            used.insert(format!("{path}.part.segs"));
+            used.insert(path);
+        }
+        used
     }
 
     pub fn receive_offer(&mut self, incoming: IncomingOffer) -> Result<bool, String> {
@@ -183,7 +222,7 @@ impl QueueState {
         if inputs.is_empty() {
             return Err("请输入下载地址".into());
         }
-        let mut used = reserve_paths(&self.tasks);
+        let mut used = self.reserved();
         let mut ticket = direct_ticket;
         let mut remember_auto = false;
 
@@ -245,10 +284,18 @@ impl QueueState {
     }
 
     pub fn pump(&mut self) {
-        if self.exiting {
+        if self.exiting || self.active.len() >= self.settings.concurrent as usize {
             return;
         }
         let now = now_ms();
+        let has_eligible = self.tasks.iter().any(|t| {
+            !self.active.contains_key(&t.id)
+                && (t.status == TaskStatus::Queued
+                    || (t.status == TaskStatus::Scheduled && t.scheduled <= now))
+        });
+        if !has_eligible {
+            return;
+        }
         let mut eligible: Vec<(usize, i64, u64)> = self
             .tasks
             .iter()
@@ -271,6 +318,34 @@ impl QueueState {
         }
     }
 
+    pub fn compact_idle(&mut self) {
+        if !self.active.is_empty() {
+            return;
+        }
+        self.client_pool.clear();
+        self.history.clear();
+        self.history.shrink_to_fit();
+        self.last_done.clear();
+        self.last_done.shrink_to_fit();
+        for t in self.tasks.iter_mut().chain(&mut self.deleted) {
+            t.history.clear();
+            t.history.shrink_to_fit();
+            if t.status == TaskStatus::Done {
+                t.parts.clear();
+                t.parts.shrink_to_fit();
+            }
+        }
+        self.tasks.shrink_to_fit();
+        self.deleted.shrink_to_fit();
+        self.headers.shrink_to_fit();
+        self.tickets.shrink_to_fit();
+        self.active.shrink_to_fit();
+        self.file_jobs.shrink_to_fit();
+        self.store.shrink_idle();
+        trim_process_memory();
+        self.compacted = true;
+    }
+
     fn resolve_proxies_for(&self, url: &str) -> Result<Vec<String>, String> {
         match self.settings.proxy.as_str() {
             "direct" => Ok(Vec::new()),
@@ -283,6 +358,7 @@ impl QueueState {
         let (id, raw_url, task_limit, task_threads, task_path, expected_hash, hls_variant) = {
             let task = &mut self.tasks[idx];
             task.status = TaskStatus::Running;
+            task.phase = None;
             task.error = None;
             task.speed = 0;
             (
@@ -327,7 +403,8 @@ impl QueueState {
         let task_limiter = RateLimiter::new(task_limit);
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
 
-        let http = match HttpCtx::new(
+        let http = match HttpCtx::with_pool(
+            &self.client_pool,
             &proxies,
             url,
             headers,
@@ -353,11 +430,12 @@ impl QueueState {
             threads: task_threads,
             expected_hash,
             hls_variant,
-            has_custom_name: false,
+            has_custom_name: self.tasks[idx].keep_name,
             ticket,
         };
 
         let job_id = id.clone();
+        self.tasks[idx].phase = Some(TransferPhase::Connecting);
         let forward = self.engine_tx.clone();
         tokio::spawn(async move {
             while let Some(ev) = ev_rx.recv().await {
@@ -369,11 +447,15 @@ impl QueueState {
         self.active.insert(
             id,
             ActiveJob {
+                stream_offset: None,
+                last_progress: Instant::now(),
                 cancel_tx,
                 task_limiter,
                 stop_kind: None,
             },
         );
+        self.idle_since = None;
+        self.compacted = false;
         self.dirty = true;
     }
 
@@ -384,8 +466,50 @@ impl QueueState {
     ) -> Option<(String, String)> {
         let mut notify_msg: Option<(String, String)> = None;
         match ev {
+            EngineEvent::Retrying(n) => {
+                if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+                    t.phase = Some(TransferPhase::Retrying(n));
+                    t.speed = 0;
+                    self.dirty = true;
+                }
+            }
+            EngineEvent::StreamProgress {
+                verified,
+                retained,
+                total,
+            } => {
+                if let Some(job) = self.active.get_mut(id) {
+                    if job.stream_offset.is_none_or(|previous| verified < previous) {
+                        self.last_done.insert(id.to_owned(), verified);
+                    }
+                    job.stream_offset = Some(verified);
+                    job.last_progress = Instant::now();
+                }
+                if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+                    t.done = retained;
+                    t.total = total;
+                    t.phase = (verified < retained).then_some(TransferPhase::Checking);
+                    t.parts = vec![if total > 0 {
+                        retained as f32 / total as f32
+                    } else {
+                        0.0
+                    }];
+                    self.dirty = true;
+                }
+            }
             EngineEvent::Progress { done, total, parts } => {
                 if let Some(t) = self.tasks.iter_mut().find(|x| x.id == id) {
+                    if t.done != done
+                        || matches!(
+                            t.phase,
+                            Some(TransferPhase::Connecting | TransferPhase::Retrying(_))
+                        )
+                    {
+                        t.phase = None;
+                        if let Some(job) = self.active.get_mut(id) {
+                            job.last_progress = Instant::now();
+                        }
+                    }
                     t.done = done;
                     if total > 0 {
                         t.total = total;
@@ -395,7 +519,7 @@ impl QueueState {
                 }
             }
             EngineEvent::Filename(new_name) => {
-                let used = reserve_paths(&self.tasks);
+                let used = self.reserved();
                 let mut used_mut = used;
                 if let Some(t) = self.tasks.iter_mut().find(|x| x.id == id) {
                     if !new_name.eq_ignore_ascii_case(&t.name) && t.done == 0 {
@@ -413,7 +537,7 @@ impl QueueState {
                 }
             }
             EngineEvent::Format(ext) => {
-                let mut used = reserve_paths(&self.tasks);
+                let mut used = self.reserved();
                 if let Some(t) = self.tasks.iter_mut().find(|x| x.id == id) {
                     if !t.name.to_ascii_lowercase().ends_with(&format!(".{ext}")) {
                         let stem = Path::new(&t.name)
@@ -463,11 +587,16 @@ impl QueueState {
                 // The browser kept its own download (fallback, timeout or disconnect):
                 // drop our duplicate transfer.
                 self.tickets.remove(id);
-                let _ = self.control_task(id, "remove");
+                if let Some(job) = self.active.get_mut(id) {
+                    if job.stop_kind.as_deref() != Some("remove") {
+                        job.stop_kind = Some("discard".into());
+                    }
+                    let _ = job.cancel_tx.send(true);
+                }
                 self.dirty = true;
             }
             EngineEvent::Done { size, md5, sha256 } => {
-                self.active.remove(id);
+                let stop = self.active.remove(id).and_then(|a| a.stop_kind);
                 self.last_done.remove(id);
                 if let Some(tk) = self.tickets.remove(id) {
                     let _ = tk.reply_tx.send(TicketReply::Accepted);
@@ -475,6 +604,8 @@ impl QueueState {
                 if let Some(t) = self.tasks.iter_mut().find(|x| x.id == id) {
                     write_zone_identifier(Path::new(&t.path));
                     t.status = TaskStatus::Done;
+                    t.file_id = crate::recycle::stamp(Path::new(&t.path));
+                    t.phase = None;
                     t.done = size;
                     t.total = size;
                     t.speed = 0;
@@ -483,8 +614,13 @@ impl QueueState {
                     t.parts = vec![1.0; t.parts.len().max(1)];
                     notify_msg = Some(("下载完成".into(), t.name.clone()));
                 }
-                self.save_disk();
-                self.check_post_action_trigger();
+                if matches!(stop.as_deref(), Some("remove" | "discard")) {
+                    self.finish_removal(id, stop.as_deref() == Some("discard"));
+                    notify_msg = None;
+                } else {
+                    self.save_disk();
+                    self.check_post_action_trigger();
+                }
                 self.pump();
                 self.dirty = true;
             }
@@ -494,14 +630,15 @@ impl QueueState {
                 if let Some(tk) = self.tickets.remove(id) {
                     let _ = tk.reply_tx.send(TicketReply::Fallback(None));
                 }
-                if stop_kind.as_deref() == Some("remove") || stop_kind.as_deref() == Some("remove_with_file") {
-                    self.remove_task_internal(id, stop_kind.as_deref() == Some("remove_with_file"));
+                if matches!(stop_kind.as_deref(), Some("remove" | "discard")) {
+                    self.finish_removal(id, stop_kind.as_deref() == Some("discard"));
                 } else if let Some(t) = self.tasks.iter_mut().find(|x| x.id == id) {
                     t.status = if self.exiting {
                         TaskStatus::Queued
                     } else {
                         TaskStatus::Paused
                     };
+                    t.phase = None;
                     t.speed = 0;
                     self.save_disk();
                 }
@@ -514,10 +651,11 @@ impl QueueState {
                 if let Some(tk) = self.tickets.remove(id) {
                     let _ = tk.reply_tx.send(TicketReply::Fallback(Some(msg.clone())));
                 }
-                if stop_kind.as_deref() == Some("remove") || stop_kind.as_deref() == Some("remove_with_file") {
-                    self.remove_task_internal(id, stop_kind.as_deref() == Some("remove_with_file"));
+                if matches!(stop_kind.as_deref(), Some("remove" | "discard")) {
+                    self.finish_removal(id, stop_kind.as_deref() == Some("discard"));
                 } else if let Some(t) = self.tasks.iter_mut().find(|x| x.id == id) {
                     t.status = TaskStatus::Error;
+                    t.phase = None;
                     t.speed = 0;
                     t.error = Some(msg.clone());
                     notify_msg = Some(("下载失败".into(), format!("{} · {}", t.name, msg)));
@@ -530,20 +668,13 @@ impl QueueState {
         notify_msg
     }
 
-    fn remove_task_internal(&mut self, id: &str, delete_file: bool) {
-        if let Some(pos) = self.tasks.iter().position(|t| t.id == id) {
-            let t = self.tasks.remove(pos);
-            self.headers.remove(id);
-            cleanup(Path::new(&t.path));
-            if delete_file {
-                let _ = trash_file(Path::new(&t.path));
-            }
-            self.save_disk();
-            self.dirty = true;
-        }
-    }
-
     pub fn control_task(&mut self, id: &str, kind: &str) -> Result<(), String> {
+        if self.file_jobs.contains_key(id) {
+            return Err("正在处理文件".into());
+        }
+        if kind == "redownload" {
+            return self.redownload(id);
+        }
         let idx = self
             .tasks
             .iter()
@@ -559,30 +690,9 @@ impl QueueState {
                 self.dirty = true;
                 return Ok(());
             }
-            "redownload" => {
-                if self.active.contains_key(id) {
-                    return Err("请先暂停正在进行的任务".into());
-                }
-                let p = PathBuf::from(&self.tasks[idx].path);
-                let _ = trash_file(&p);
-                cleanup(&p);
-                let t = &mut self.tasks[idx];
-                t.done = 0;
-                t.total = 0;
-                t.speed = 0;
-                t.parts.clear();
-                t.md5 = None;
-                t.sha256 = None;
-                t.error = None;
-                t.status = TaskStatus::Queued;
-                self.save_disk();
-                self.pump();
-                self.dirty = true;
-                return Ok(());
-            }
             "pause" => {
                 if let Some(job) = self.active.get_mut(id) {
-                    job.stop_kind = Some("pause".into());
+                    job.stop_kind.get_or_insert_with(|| "pause".into());
                     let _ = job.cancel_tx.send(true);
                 } else if self.tasks[idx].status != TaskStatus::Done {
                     self.tasks[idx].status = TaskStatus::Paused;
@@ -603,12 +713,12 @@ impl QueueState {
                 self.dirty = true;
                 return Ok(());
             }
-            "remove" | "remove_with_file" => {
+            "remove" => {
                 if let Some(job) = self.active.get_mut(id) {
                     job.stop_kind = Some(kind.into());
                     let _ = job.cancel_tx.send(true);
                 } else {
-                    self.remove_task_internal(id, kind == "remove_with_file");
+                    self.archive(id, false)?;
                 }
                 return Ok(());
             }
@@ -621,16 +731,19 @@ impl QueueState {
         if clean.is_empty() {
             return Err("文件名无效".into());
         }
-        let mut used = reserve_paths(&self.tasks);
+        let mut used = self.reserved();
         let t = self
             .tasks
             .iter_mut()
             .find(|x| x.id == id)
             .ok_or_else(|| "任务不存在".to_string())?;
-        if self.active.contains_key(id) {
+        if self.active.contains_key(id) || self.file_jobs.contains_key(id) {
             return Err("请先暂停任务再重命名".into());
         }
         let old_path = PathBuf::from(&t.path);
+        if t.status == TaskStatus::Done && t.file_id.is_some() && crate::recycle::stamp(&old_path) != t.file_id {
+            return Err("原文件已变化，请先检查文件状态".into());
+        }
         let dir = old_path.parent().unwrap_or_else(|| Path::new(&self.settings.folder));
         let dest = unique_file(dir, &clean, &mut used);
         if old_path.exists() {
@@ -645,6 +758,7 @@ impl QueueState {
             let _ = fs::rename(&old_meta, format!("{}.part.json", dest.to_string_lossy()));
         }
         t.name = dest.file_name().and_then(|s| s.to_str()).unwrap_or(&clean).to_string();
+        t.keep_name = true;
         t.path = dest.to_string_lossy().into_owned();
         t.category = match_category(&t.name, &self.settings.categories);
         self.save_disk();
@@ -670,6 +784,11 @@ impl QueueState {
             .ok_or_else(|| "任务不存在".to_string())?;
         if t.status == TaskStatus::Done {
             return Err("已完成任务无需更新链接".into());
+        }
+        if Url::parse(&t.url).ok().zip(Url::parse(&valid).ok())
+            .is_none_or(|(old, new)| !crate::engine::same_origin(&old, &new)) {
+            self.headers.remove(id);
+            t.has_headers = false;
         }
         t.url = valid;
         t.error = None;
@@ -748,12 +867,23 @@ impl QueueState {
         self.sample_at = Instant::now();
 
         if !self.active.is_empty() || self.speed > 0 {
+            self.idle_since = None;
+            self.compacted = false;
             let mut total_speed = 0u64;
             for t in &mut self.tasks {
-                if self.active.contains_key(&t.id) {
-                    let prev = *self.last_done.get(&t.id).unwrap_or(&t.done);
-                    self.last_done.insert(t.id.clone(), t.done);
-                    let spd = ((t.done.saturating_sub(prev)) as f64 / elapsed).round() as u64;
+                if let Some(job) = self.active.get(&t.id) {
+                    // Count wire progress independently of the retained prefix during replay.
+                    let offset = job.stream_offset.unwrap_or(t.done);
+                    let prev = self
+                        .last_done
+                        .insert(t.id.clone(), offset)
+                        .unwrap_or(offset);
+                    let spd = ((offset.saturating_sub(prev)) as f64 / elapsed).round() as u64;
+                    if job.last_progress.elapsed() >= Duration::from_secs(3)
+                        && !matches!(t.phase, Some(TransferPhase::Retrying(_)))
+                    {
+                        t.phase = Some(TransferPhase::Waiting);
+                    }
                     t.speed = spd;
                     total_speed += spd;
                     if t.history.len() >= 60 {
@@ -768,6 +898,11 @@ impl QueueState {
             }
             self.history.push(total_speed);
             self.dirty = true;
+        } else if !self.compacted {
+            let since = *self.idle_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_secs(15) {
+                self.compact_idle();
+            }
         }
 
         if let Some(target_ms) = self.post_action_at {
@@ -805,6 +940,9 @@ pub async fn compute_hash_for_task(
         if t.status != TaskStatus::Done {
             return Err("仅已完成任务可计算校验值".into());
         }
+        if t.file_id.is_some() && crate::recycle::stamp(Path::new(&t.path)) != t.file_id {
+            return Err("原文件已变化，请先检查文件状态".into());
+        }
         PathBuf::from(&t.path)
     };
     let (_tx, cancel_rx) = watch::channel(false);
@@ -812,7 +950,7 @@ pub async fn compute_hash_for_task(
         .await
         .map_err(|e| e.to_string())?;
     let mut g = state.lock().await;
-    if let Some(t) = g.tasks.iter_mut().find(|x| x.id == id) {
+    if let Some(t) = g.tasks.iter_mut().find(|x| x.id == id && x.status == TaskStatus::Done && Path::new(&x.path) == path) {
         t.md5 = Some(md5_hex);
         t.sha256 = Some(sha_hex);
         g.save_disk();
@@ -894,7 +1032,10 @@ pub async fn wait_shutdown(state: Arc<Mutex<QueueState>>) {
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        let empty = { state.lock().await.active.is_empty() };
+        let empty = {
+            let g = state.lock().await;
+            g.active.is_empty() && g.file_jobs.is_empty()
+        };
         if empty {
             break;
         }
@@ -902,4 +1043,51 @@ pub async fn wait_shutdown(state: Arc<Mutex<QueueState>>) {
     }
     let g = state.lock().await;
     g.save_disk();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_idle_releases_transient_buffers_and_client_pool() {
+        let dir = std::env::temp_dir().join(format!("flux_idle_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut q = QueueState::new(
+            Storage::new(dir.join("state.json")),
+            dir.join("manifest.json"),
+            tx,
+        );
+        q.exiting = true;
+        let _ = q.client_pool.resolve(&[]).unwrap();
+        q.history = vec![1024; 60];
+        q.last_done.insert("t1".into(), 512);
+        let input = AddInput {
+            url: "https://example.com/a.bin".into(),
+            name: Some("a.bin".into()),
+            folder: Some(dir.to_string_lossy().into()),
+            threads: Some(4),
+            limit: None,
+            scheduled: None,
+            expected_hash: None,
+            headers: None,
+            offer_id: None,
+            remember: None,
+            hls_variant: None,
+        };
+        q.add_tasks(vec![input], None).unwrap();
+        q.tasks[0].status = TaskStatus::Done;
+        q.tasks[0].parts = vec![1.0; 16];
+        q.tasks[0].history = vec![2048; 60];
+
+        q.compact_idle();
+        assert!(q.compacted);
+        assert_eq!(q.history.capacity(), 0);
+        assert_eq!(q.last_done.capacity(), 0);
+        assert_eq!(q.tasks[0].history.capacity(), 0);
+        assert_eq!(q.tasks[0].parts.capacity(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

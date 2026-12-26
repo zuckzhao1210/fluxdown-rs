@@ -1,4 +1,4 @@
-import { fmtBytes } from "./format.js";
+import { fmtBytes, phaseLabel } from "./format.js";
 
 const panel = document.getElementById("progress");
 const arc = document.getElementById("arc");
@@ -31,7 +31,7 @@ function paint(task) {
   const suffix = task.name.match(/\.[a-z0-9]{1,8}$/i)?.[0] || "";
   setText(filename, task.name.slice(0, task.name.length - suffix.length));
   setText(extension, suffix);
-  setText(speed, fmtBytes(task.speed) + "/s");
+  setText(speed, phaseLabel(task.phase) || (task.speed ? fmtBytes(task.speed) + "/s" : "下载中"));
   setText(size, fmtBytes(task.done) + (task.total ? " / " + fmtBytes(task.total) : ""));
   setText(counter, task.count > 1 ? task.index + " / " + task.count : "");
 
