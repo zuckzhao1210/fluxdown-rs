@@ -803,6 +803,58 @@ form > [role=alert]:empty { display: none; }
   border-bottom: 1px solid color-mix(in srgb, var(--red) 24%, var(--edge));
   font-size: 12px;
 }
+dialog:has(.settings-form) { width: 610px; }
+.settings-body { display: grid; grid-template-columns: 140px minmax(0, 1fr); grid-template-rows: 100%; height: 322px; min-height: 0; }
+.settings-body [role=tablist] {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 14px 9px;
+  background: var(--nav);
+  border-right: 1px solid var(--edge);
+  overflow: auto;
+}
+.settings-body [role=tab] {
+  justify-content: flex-start;
+  gap: 9px;
+  padding-inline: 11px;
+  min-height: 33px;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  color: var(--secondary);
+}
+.settings-body [role=tab]:hover { background: var(--hover); }
+.settings-body [role=tab][aria-selected=true] { color: var(--blue); background: var(--tint); font-weight: 600; }
+.settings-body .fields { padding: 18px 22px; gap: 15px; }
+.settings-body .fields[hidden] { display: none; }
+.settings-body h3 { font-size: 14px; }
+.settings-body .fields label.cat-row { display: grid; gap: 8px; }
+.settings-body #page-categories { gap: 9px; }
+.settings-form footer { margin-top: 0; }
+.settings-body .verification { padding-block: 15px; border-top: 1px solid var(--edge); }
+.verification-state { margin-left: auto; color: var(--muted); }
+.verification:has([role=switch]:not(:checked)) .verification-state { color: var(--red); }
+.verification input[role=switch] {
+  width: 32px;
+  height: 18px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--muted);
+  justify-content: start;
+  padding: 2px;
+}
+.verification input[role=switch]::after {
+  content: "";
+  width: 14px;
+  height: 14px;
+  background: white;
+  border: 0;
+  border-radius: 50%;
+  transform: none;
+}
+.verification input[role=switch]:checked { background: var(--accent); }
+.verification input[role=switch]:checked::after { transform: translateX(14px); }
 .cat-row { display: grid; grid-template-columns: 96px 1fr; gap: 8px; align-items: center; }
 
 /* About & Open-Source Licenses Modal */

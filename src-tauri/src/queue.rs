@@ -407,6 +407,7 @@ impl QueueState {
         let http = match HttpCtx::with_pool(
             &self.client_pool,
             &proxies,
+            self.settings.verify_https,
             url,
             headers,
             self.settings.retries,
@@ -972,8 +973,10 @@ pub fn make_simple_http_ctx(
     };
     let (_tx, cancel_rx) = watch::channel(false);
     let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
-    HttpCtx::new(
+    HttpCtx::with_pool(
+        &ClientPool::default(),
         &proxies,
+        settings.verify_https,
         url.clone(),
         headers,
         settings.retries,
@@ -1061,7 +1064,7 @@ mod tests {
             tx,
         );
         q.exiting = true;
-        let _ = q.client_pool.resolve(&[]).unwrap();
+        let _ = q.client_pool.resolve(&[], true).unwrap();
         q.history = vec![1024; 60];
         q.last_done.insert("t1".into(), 512);
         let input = AddInput {

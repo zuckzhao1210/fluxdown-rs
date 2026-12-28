@@ -37,20 +37,26 @@
   - 支持**文件自动分类**、**剪贴板链接监听**、**通配符批量新建任务**、**全局限速**、**HTTP / SOCKS 代理**、**定时任务**、**MD5 / SHA-256 哈希校验**、**Windows 原生分享**以及下载完成后自动执行动作（关机 / 休眠 / 睡眠 / 退出 / 提示音）。
   - 敏感凭据使用 Windows DPAPI 本地加密持久化存储。
 
+## HTTPS 证书验证
+
+在「设置 → 网络 → 验证 HTTPS 证书」切换并保存。新安装和旧版升级均默认开启。设置适用于 FluxDown 自身发起的下载和 HLS 探测，浏览器自行处理的请求遵循浏览器设置。进行中的任务沿用启动时的选项，可暂停后继续以应用新设置。
+
+关闭后将跳过服务器证书和主机名检查，存在下载内容被替换或登录凭据泄露的风险。仅在可信环境中临时排障，完成后恢复验证。
+
 ## 快速安装
 
 前往 [Releases 页面](https://github.com/zuckzhao1210/fluxdown-rs/releases) 下载最新版本的桌面客户端与浏览器扩展：
 
 ### 1. 安装桌面客户端（二选一）
 
-- 下载 [Windows x64 安装版](https://github.com/zuckzhao1210/fluxdown-rs/releases/download/v2.2.1/FluxDown_2.2.1_x64-setup.exe) 并运行。安装程序会自动注册 Native Messaging Host。
-- 下载 [Windows x64 便携版](https://github.com/zuckzhao1210/fluxdown-rs/releases/download/v2.2.1/FluxDown_2.2.1_windows_x64_portable.zip)，解压后运行 `FluxDown.exe`。如需配合浏览器扩展使用，可在应用内或命令行执行 `FluxDown.exe --register-host` 注册桥接。
+- 下载 [Windows x64 安装版](https://github.com/zuckzhao1210/fluxdown-rs/releases/download/v2.3.0/FluxDown_2.3.0_x64-setup.exe) 并运行。安装程序会自动注册 Native Messaging Host。
+- 下载 [Windows x64 便携版](https://github.com/zuckzhao1210/fluxdown-rs/releases/download/v2.3.0/FluxDown_2.3.0_windows_x64_portable.zip)，解压后运行 `FluxDown.exe`。如需配合浏览器扩展使用，可在应用内或命令行执行 `FluxDown.exe --register-host` 注册桥接。
 
 > 系统要求：Windows 10 / 11 (x64)，需已安装 Microsoft Edge WebView2 Runtime（Windows 11 默认内置）。
 
 ### 2. 安装浏览器扩展（Chrome / Edge）
 
-1. 下载 [FluxDown 浏览器扩展 v1.0.4](https://github.com/zuckzhao1210/fluxdown-rs/releases/download/v2.2.1/FluxDown-Extension_1.0.4.zip) 并解压到固定目录，也可以直接使用客户端安装目录下的 `resources\extension` 文件夹。
+1. 下载 [FluxDown 浏览器扩展 v1.0.4](https://github.com/zuckzhao1210/fluxdown-rs/releases/download/v2.3.0/FluxDown-Extension_1.0.4.zip) 并解压到固定目录，也可以直接使用客户端安装目录下的 `resources\extension` 文件夹。
 2. 打开浏览器的扩展管理页面：
    - Chrome：`chrome://extensions/`
    - Edge：`edge://extensions/`

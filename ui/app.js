@@ -1291,7 +1291,7 @@ const SHORTCUTS = [
 let cachedAbout = null;
 
 async function openAboutDialog() {
-  const fallbackVer = uiState.data?.version || "2.2.1";
+  const fallbackVer = uiState.data?.version || "2.3.0";
   const info = cachedAbout || await flux.aboutInfo().catch(() => ({
     version: fallbackVer,
     author: "Zuck Zhao",
@@ -1479,9 +1479,95 @@ function openSettingsDialog(focusSection = "") {
     });
     const err = el("div", { role: "alert" });
 
+    const verifyHttps = el("input", {
+      type: "checkbox", role: "switch", checked: s.verifyHttps !== false,
+      "aria-label": "验证 HTTPS 证书",
+    });
+    const verificationState = el("span", { className: "verification-state", role: "status" });
+    const refreshVerification = () => {
+      verificationState.textContent = verifyHttps.checked ? "已开启" : "已关闭 · 不安全";
+    };
+    verifyHttps.addEventListener("change", refreshVerification);
+    refreshVerification();
+
+    const pages = [
+      ["general", "常规", "settings", [
+        el("label", {}, el("span", { className: "inline-row" }, "默认保存目录", el("button", {
+          type: "button", className: "link",
+          onClick: async () => { const p = await flux.pickFolder(); if (p) folder.value = p; },
+        }, "选择")), folder),
+        el("label", {}, "主题外观", theme),
+        el("label", { className: "check" }, autoStart, "开机自动静默启动至托盘"),
+        el("label", { className: "check" }, notify, "下载完成或失败时发送系统通知"),
+      ]],
+      ["downloads", "下载", "download", [
+        el("div", { className: "columns" }, el("label", {}, "单任务线程数 (1-32)", threads), el("label", {}, "同时下载数 (1-20)", concurrent)),
+        el("div", { className: "columns" }, el("label", {}, "重试次数 (0-20)", retries), el("label", {}, "全局限速 (KB/s)", limit)),
+      ]],
+      ["network", "网络", "shield", [
+        el("label", {}, "代理 (system / direct / http:// / socks5://)", proxy),
+        el("label", { className: "check verification" }, "验证 HTTPS 证书", verificationState, verifyHttps),
+      ]],
+      ["categories", "文件分类", "folder", [
+        el("label", { className: "check" }, autoCategory, "按文件类型自动归类子目录"),
+        ...catInputs.map((c) => el("label", { className: "cat-row" }, el("span", { textContent: c.name }), c.input)),
+      ]],
+      ["integration", "浏览器扩展", "puzzle", [
+        el("label", { className: "check" }, confirm, "浏览器接管下载前弹窗确认"),
+        el("div", { className: "summary" }, regStatus, el("span", { className: "space" }),
+          el("button", {
+            type: "button",
+            onClick: async () => {
+              try {
+                const list = await flux.registerHost();
+                regStatus.className = "green";
+                regStatus.textContent = `已注册: ${list.join(", ")}`;
+              } catch (ex) {
+                err.textContent = String(ex);
+              }
+            },
+          }, "一键注册宿主"),
+          el("button", { type: "button", onClick: () => runSafe(flux.openExtension()) }, "打开扩展目录")
+        ),
+      ]],
+      ["clipboard", "剪贴板", "paste", [
+        el("label", { className: "check" }, clipboard, "监听剪贴板中的下载链接"),
+        el("label", {}, "剪贴板匹配后缀（* 为全部链接）", clipboardExts),
+      ]],
+    ];
+
+    const tabs = pages.map(([id, title, glyph, fields], i) => {
+      const tab = el("button", {
+        type: "button", id: "tab-" + id, role: "tab", "aria-controls": "page-" + id,
+        onClick: () => selectPage(i),
+        onKeyDown: (e) => {
+          const last = pages.length - 1;
+          const next = { ArrowDown: i === last ? 0 : i + 1, ArrowUp: i ? i - 1 : last, Home: 0, End: last }[e.key];
+          if (next == null) return;
+          e.preventDefault();
+          selectPage(next);
+          tabs[next].tab.focus();
+        },
+      }, icon(glyph), title);
+      const panel = el("div", {
+        id: "page-" + id, role: "tabpanel", "aria-labelledby": tab.id, className: "fields",
+      }, el("h3", { textContent: title }), fields);
+      panel.addEventListener("invalid", () => selectPage(i), true);
+      return { tab, panel };
+    });
+    function selectPage(index) {
+      tabs.forEach(({ tab, panel }, i) => {
+        tab.setAttribute("aria-selected", String(i === index));
+        tab.tabIndex = i === index ? 0 : -1;
+        panel.hidden = i !== index;
+      });
+    }
+    selectPage(Math.max(0, pages.findIndex(([id]) => id === focusSection)));
+
     return el(
       "form",
       {
+        className: "settings-form",
         onSubmit: async (e) => {
           e.preventDefault();
           err.textContent = "";
@@ -1499,6 +1585,7 @@ function openSettingsDialog(focusSection = "") {
               retries: Number(retries.value),
               limit: Math.max(0, Number(limit.value || 0)) * 1024,
               proxy: proxy.value.trim(),
+              verifyHttps: verifyHttps.checked,
               theme: theme.value,
               clipboard: clipboard.checked,
               clipboardExts: clipboardExts.value.trim(),
@@ -1513,47 +1600,9 @@ function openSettingsDialog(focusSection = "") {
         },
       },
       el("header", {}, el("h2", { textContent: "设置" }), el("button", { type: "button", className: "icon", onClick: close }, icon("x"))),
-      el(
-        "div",
-        { className: "fields" },
-        el("label", {}, el("span", { className: "inline-row" }, "默认保存目录", el("button", { type: "button", className: "link", onClick: async () => { const p = await flux.pickFolder(); if (p) folder.value = p; } }, "选择")), folder),
-        el("label", { className: "check" }, autoCategory, "按文件类型自动归类子目录"),
-        el("div", { className: "columns" }, el("label", {}, "单任务线程数 (1-32)", threads), el("label", {}, "同时下载数 (1-20)", concurrent)),
-        el("div", { className: "columns" }, el("label", {}, "重试次数 (0-20)", retries), el("label", {}, "全局限速 (KB/s)", limit)),
-        el("div", { className: "columns" }, el("label", {}, "代理 (system / direct / socks5://)", proxy), el("label", {}, "主题外观", theme)),
-        el("label", { className: "check" }, confirm, "浏览器接管下载前弹窗确认"),
-        el("label", { className: "check" }, notify, "下载完成或失败时发送系统通知"),
-        el("label", { className: "check" }, autoStart, "开机自动静默启动至托盘"),
-        el("label", { className: "check" }, clipboard, "监听剪贴板中的下载链接"),
-        el("label", {}, "剪贴板匹配后缀（* 为全部链接）", clipboardExts),
-        el(
-          "details",
-          { open: focusSection === "integration" },
-          el("summary", { textContent: "浏览器扩展与宿主集成" }),
-          el("div", { className: "sub-fields" },
-            el("div", { className: "summary" }, regStatus, el("span", { className: "space" }),
-              el("button", {
-                type: "button",
-                onClick: async () => {
-                  try {
-                    const list = await flux.registerHost();
-                    regStatus.className = "green";
-                    regStatus.textContent = `已注册: ${list.join(", ")}`;
-                  } catch (ex) {
-                    err.textContent = String(ex);
-                  }
-                },
-              }, "一键注册宿主"),
-              el("button", { type: "button", onClick: () => runSafe(flux.openExtension()) }, "打开扩展目录")
-            )
-          )
-        ),
-        el(
-          "details",
-          {},
-          el("summary", { textContent: "自定义分类规则" }),
-          el("div", { className: "sub-fields" }, catInputs.map((c) => el("div", { className: "cat-row" }, el("span", { textContent: c.name }), c.input)))
-        )
+      el("div", { className: "settings-body" },
+        el("div", { role: "tablist", "aria-label": "设置分类", "aria-orientation": "vertical" }, tabs.map(({ tab }) => tab)),
+        tabs.map(({ panel }) => panel)
       ),
       err,
       el("footer", {}, el("button", { type: "button", onClick: close }, "取消"), el("button", { type: "submit", className: "primary", textContent: "保存设置" }))

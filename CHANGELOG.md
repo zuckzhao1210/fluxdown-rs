@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-12-28
+
+### Added
+- 在“设置 → 网络”新增 HTTPS 证书验证开关，默认开启。下载与 HLS 探测按验证模式分别使用连接。
+
+### Changed
+- 设置分为常规、下载、网络、文件分类、浏览器扩展和剪贴板六个子页。切页保留未保存的修改，原有浏览器扩展入口直接打开对应子页。
+
 ## [2.2.1] - 2026-12-26
 
 ### Added

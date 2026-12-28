@@ -144,8 +144,10 @@ pub async fn wait_cancel(mut rx: watch::Receiver<bool>) {
     }
 }
 
-pub fn build_client(proxy_url: Option<&str>) -> Result<Client, EngineErr> {
+fn build_client(proxy_url: Option<&str>, verify_https: bool) -> Result<Client, EngineErr> {
     let mut builder = Client::builder()
+        .danger_accept_invalid_certs(!verify_https)
+        .danger_accept_invalid_hostnames(!verify_https)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30))
@@ -168,29 +170,34 @@ pub fn build_client(proxy_url: Option<&str>) -> Result<Client, EngineErr> {
 
 #[derive(Default, Clone)]
 pub struct ClientPool {
-    inner: Arc<Mutex<HashMap<Option<String>, Client>>>,
+    inner: Arc<Mutex<HashMap<(Option<String>, bool), Client>>>,
 }
 
 impl ClientPool {
-    pub fn get_or_build(&self, proxy_url: Option<&str>) -> Result<Client, EngineErr> {
-        let key = proxy_url.map(str::to_owned);
+    fn get_or_build(
+        &self,
+        proxy_url: Option<&str>,
+        verify_https: bool,
+    ) -> Result<Client, EngineErr> {
+        // Never reuse an unchecked TLS connection after verification is re-enabled.
+        let key = (proxy_url.map(str::to_owned), verify_https);
         if let Some(c) = self.inner.lock().unwrap().get(&key).cloned() {
             return Ok(c);
         }
-        let built = build_client(proxy_url)?;
+        let built = build_client(proxy_url, verify_https)?;
         let mut guard = self.inner.lock().unwrap();
         Ok(guard.entry(key).or_insert_with(|| built).clone())
     }
 
-    pub fn resolve(&self, proxies: &[String]) -> Result<Vec<Client>, EngineErr> {
+    pub fn resolve(&self, proxies: &[String], verify_https: bool) -> Result<Vec<Client>, EngineErr> {
         let mut clients = Vec::new();
         for p in proxies {
-            if let Ok(c) = self.get_or_build(Some(p)) {
+            if let Ok(c) = self.get_or_build(Some(p), verify_https) {
                 clients.push(c);
             }
         }
         if clients.is_empty() {
-            clients.push(self.get_or_build(None)?);
+            clients.push(self.get_or_build(None, verify_https)?);
         }
         Ok(clients)
     }
@@ -277,6 +284,7 @@ pub struct HttpCtx {
 }
 
 impl HttpCtx {
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         proxies: &[String],
@@ -290,17 +298,10 @@ impl HttpCtx {
         global_limiter: RateLimiter,
         event_tx: tokio::sync::mpsc::UnboundedSender<EngineEvent>,
     ) -> Result<Self, EngineErr> {
-        let mut clients = Vec::new();
-        for p in proxies {
-            if let Ok(c) = build_client(Some(p)) {
-                clients.push(c);
-            }
-        }
-        if clients.is_empty() {
-            clients.push(build_client(None)?);
-        }
-        Ok(Self::from_clients(
-            clients,
+        Self::with_pool(
+            &ClientPool::default(),
+            proxies,
+            true,
             origin_url,
             custom_headers,
             retries,
@@ -310,13 +311,14 @@ impl HttpCtx {
             task_limiter,
             global_limiter,
             event_tx,
-        ))
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn with_pool(
         pool: &ClientPool,
         proxies: &[String],
+        verify_https: bool,
         origin_url: Url,
         custom_headers: HashMap<String, String>,
         retries: u32,
@@ -327,7 +329,7 @@ impl HttpCtx {
         global_limiter: RateLimiter,
         event_tx: tokio::sync::mpsc::UnboundedSender<EngineEvent>,
     ) -> Result<Self, EngineErr> {
-        let clients = pool.resolve(proxies)?;
+        let clients = pool.resolve(proxies, verify_https)?;
         Ok(Self::from_clients(
             clients,
             origin_url,
@@ -667,11 +669,14 @@ mod tests {
     #[test]
     fn client_pool_reuses_and_clears_idle_clients() {
         let pool = ClientPool::default();
-        let a = pool.resolve(&[]).unwrap();
-        let b = pool.resolve(&[]).unwrap();
+        let a = pool.resolve(&[], true).unwrap();
+        let b = pool.resolve(&[], true).unwrap();
         assert_eq!(a.len(), 1);
         assert_eq!(b.len(), 1);
         assert_eq!(pool.inner.lock().unwrap().len(), 1);
+        pool.resolve(&[], false).unwrap();
+        pool.resolve(&[], true).unwrap();
+        assert_eq!(pool.inner.lock().unwrap().len(), 2);
         pool.clear();
         assert!(pool.inner.lock().unwrap().is_empty());
     }

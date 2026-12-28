@@ -102,6 +102,7 @@ pub struct Settings {
     pub limit: u64,
     pub theme: String,
     pub proxy: String,
+    pub verify_https: bool,
     pub clipboard: bool,
     pub clipboard_exts: String,
     pub auto_start: bool,
@@ -127,6 +128,7 @@ impl Default for Settings {
             limit: 0,
             theme: "system".into(),
             proxy: "system".into(),
+            verify_https: true,
             clipboard: false,
             clipboard_exts: default_clipboard_exts(),
             auto_start: false,
@@ -682,6 +684,16 @@ pub fn matches_clipboard_filter(raw_url: &str, exts_setting: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn https_verification_defaults_on_and_preserves_explicit_choice() {
+        let mut settings: Settings = serde_json::from_str(r#"{"proxy":"direct"}"#).unwrap();
+        assert!(settings.verify_https);
+        settings.verify_https = false;
+        let saved = serde_json::to_value(settings).unwrap();
+        assert_eq!(saved["verifyHttps"], false);
+        assert!(!serde_json::from_value::<Settings>(saved).unwrap().verify_https);
+    }
 
     #[test]
     fn test_sanitize_filename_reserved_and_illegal() {
